@@ -70,7 +70,41 @@ def merged_settings(defaults: dict, cfg: dict = None) -> dict:
     return merged
 
 # OCR配置
-OCR_LANGUAGES = ['ch_sim', 'en']  # 支持简体中文和英文
+OCR_LANGUAGES = ['ch_sim', 'en']  # 兼容旧调用：默认中文 + 英文
+# 识别语言预设。默认「自动」：主引擎识别后若结果像日文 / 韩文 / 繁中等，
+# 自动用系统已装的对应语言包重识别并择优（见 ocr_recognizer.auto_pick_lines）。
+# 以前这里写死 ['ch_sim','en']，截日文时中文引擎会把假名整批丢掉。
+DEFAULT_OCR_LANGUAGE = 'auto'
+OCR_LANGUAGE_PRESETS = {
+    'auto':   ('自动识别（推荐）', ['ch_sim', 'en']),
+    'zh_en':  ('简体中文 + 英文', ['ch_sim', 'en']),
+    'ja':     ('日语 + 英文', ['ja', 'en']),
+    'ko':     ('韩语 + 英文', ['ko', 'en']),
+    'zh_tra': ('繁体中文 + 英文', ['ch_tra', 'en']),
+    'en':     ('英文', ['en']),
+    'fr':     ('法语 + 英文', ['fr', 'en']),
+    'de':     ('德语 + 英文', ['de', 'en']),
+    'es':     ('西班牙语 + 英文', ['es', 'en']),
+    'ru':     ('俄语 + 英文', ['ru', 'en']),
+    # 下面 5 项与「下载语言模型…」里的官方模型一一对应：以前只能下模型
+    # 却没地方选这些语言，下载完还是用不上。
+    'pt':     ('葡萄牙语 + 英文', ['pt', 'en']),
+    'it':     ('意大利语 + 英文', ['it', 'en']),
+    'ar':     ('阿拉伯语 + 英文', ['ar', 'en']),
+    'th':     ('泰语 + 英文', ['th', 'en']),
+    'vi':     ('越南语 + 英文', ['vi', 'en']),
+}
+
+
+def get_ocr_languages(cfg=None):
+    """返回 (语言列表, 是否自动模式)。未知 / 非法值一律回退默认。"""
+    raw = cfg if cfg is not None else load_user_config()
+    key = str(raw.get('ocr_language') or DEFAULT_OCR_LANGUAGE)
+    if key not in OCR_LANGUAGE_PRESETS:
+        key = DEFAULT_OCR_LANGUAGE
+    return list(OCR_LANGUAGE_PRESETS[key][1]), key == 'auto'
+
+
 OCR_ENGINE = 'windows'  # 默认OCR引擎：windows 或 easy
 SUPPORTED_OCR_ENGINES = {
     'windows': 'Windows 系统自带',
@@ -400,7 +434,7 @@ def get_cache_settings():
 # 加载保存的配置
 user_config = load_user_config()
 
-APP_VERSION = "1.5.7"
+APP_VERSION = "1.5.8"
 BILIBILI_DYNAMIC_URL = "https://space.bilibili.com/382966397/dynamic"
 GITHUB_REPO = "2199816672/translation"
 

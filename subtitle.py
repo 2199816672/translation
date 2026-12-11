@@ -308,18 +308,27 @@ def compose_entries(entries, translations, mode, fmt='.srt'):
     """按导出模式组合字幕条目：mode ∈ {source, both, target}。
 
     - source：只导出原文
-    - target：只导出译文（缺译文时回退原文）
+    - target：只导出译文；**只要缺一条译文就整份退回 source**，绝不把
+      原文冒充译文（这是核心契约红线，不能只靠调用方记得先调
+      :func:`safe_export_mode`）
     - both：原文+译文；LRC 单行格式用 "原文 / 译文"，其余格式换行显示
     """
     if mode not in ('source', 'both', 'target'):
         raise ValueError(f"未知的导出模式: {mode}")
     result = []
     trs = translations or []
+    if mode == 'target':
+        # 以前这里是 ``text = trans or orig``，任何漏掉 safe_export_mode 的
+        # 新调用方都会静默把原文写成译文。现在把守卫收进函数本身。
+        missing = sum(1 for i in range(len(entries))
+                      if i >= len(trs) or not str(trs[i] or '').strip())
+        if missing:
+            mode = 'source'
     for i, e in enumerate(entries):
         orig = e['text']
         trans = trs[i] if i < len(trs) and trs[i] else ''
         if mode == 'target':
-            text = trans or orig
+            text = trans
         elif mode == 'both':
             if not trans:
                 text = orig

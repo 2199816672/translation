@@ -140,7 +140,8 @@ ENGINE_CATALOG = (
         'cost': '首次需安装数百 MB 依赖并下载约 100 MB 模型；CPU 上较慢',
         'best': '截图文字较杂、需要更高识别率；网络不好可手动导入模型',
         'size': '约 100 MB 模型', 'offline': True,
-        'how': '设置页点「安装」装引擎；模型会自动下载，也可手动只下'
+        'how': '设置页点「安装」装引擎；点「下载语言模型…」可按语言一键'
+               '下载官方模型（自动校验并放入当前读取目录），也可手动只下'
                '检测模型 + 简体中文两个 .pth 后放进模型文件夹离线识别中文',
         'url': 'https://www.jaided.ai/easyocr/modelhub/',
     },
@@ -173,7 +174,9 @@ ENGINE_CATALOG = (
     },
 )
 
-# 设置页「下载 / 了解更多」菜单：只给官方地址，不代管任何模型文件。
+# 设置页「下载 / 了解更多」菜单里的官方获取地址（不随安装包分发任何
+# 模型文件）。菜单首项另走 ocr_model_download 的程序内下载，这里只保留
+# 浏览器手动下载 / 选型参考的官方页面。
 DOWNLOAD_LINKS = (
     ("EasyOCR 模型下载页（官方）", "https://www.jaided.ai/easyocr/modelhub/"),
     ("EasyOCR 安装说明（GitHub）", "https://github.com/JaidedAI/EasyOCR"),
@@ -356,6 +359,20 @@ def available_languages(directory, languages=None):
     langs = list(languages or ['ch_sim', 'en'])
     return [lang for lang in langs
             if found.get(_LANG_MODELS.get(lang, f"{lang}_g2.pth"))]
+
+
+def installed_languages(directory=None):
+    """目录里**所有**已就绪的语言，不限于当前选中的语言组合。
+
+    ``available_languages()`` 故意只按识别器本次要用的语言过滤（决定能否
+    关掉联网下载）；但设置页要告诉用户「你已经下过日文 / 俄文模型」，
+    不能因为当前预设是中英就把其它已下载的语言藏起来。
+    """
+    found = _model_files(str(directory or active_model_dir()))
+    if not found.get(_DETECTION_MODEL):
+        return []
+    return [code for code in LANGUAGE_NAMES
+            if found.get(_LANG_MODELS[code])]
 
 
 def reader_languages(languages=None, root=None, legacy=None, custom=None):
@@ -832,6 +849,10 @@ def manual_download_hint(languages=None):
                 if split_files else
                 "、".join(detect['optional_missing']) or "（无）")
     return (
+        "更方便：点设置页「下载语言模型…」按语言勾选，程序会从官方地址"
+        "下载模型包、校验 md5 后自动放进当前读取目录，可取消、可续传，"
+        "下载完立即重建识别器；日文 / 韩文 / 繁中 / 法德西葡意越 / 俄文 / "
+        "阿拉伯文 / 泰文都能这样装。下面是网络实在不通时的手动保底。\n"
         "模型文件可从 EasyOCR 官方模型页 / GitHub Release 手动下载。\n"
         "放到哪里：点设置页「打开模型文件夹」直接定位，"
         "或点「复制路径」把目录粘进下载工具。\n"
@@ -881,6 +902,8 @@ def engine_catalog_text():
     lines = [
         "安装包只内置 Windows 系统自带 OCR（0 MB 模型文件）。"
         "其余方案都不随包分发，按需下载，避免安装包变大、打包变慢。",
+        "EasyOCR 各语言模型现在可在设置页「下载语言模型…」程序内一键下载："
+        "自动校验官方 md5、放进当前读取目录，进度可见、可取消、可续传。",
         "下载好并放进模型目录的文件属于用户数据，不在安装清单内："
         "以后覆盖升级、应用内一键升级都会保留，无需重新下载。",
         "",

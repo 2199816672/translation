@@ -160,8 +160,9 @@ class SubtitleFormatTests(unittest.TestCase):
         self.assertEqual(src[0]["text"], "Hello")
         tgt = sub.compose_entries(self.entries, ["你好", "世界"], "target")
         self.assertEqual(tgt[0]["text"], "你好")
-        # 缺译文时回退原文，不能出现空字幕
+        # 缺译文时整份退回原文：绝不能把某一条的原文当成译文写进去
         partial = sub.compose_entries(self.entries, ["你好"], "target")
+        self.assertEqual(partial[0]["text"], self.entries[0]["text"])
         self.assertEqual(partial[1]["text"], "World\nagain")
         both = sub.compose_entries(self.entries[:1], ["你好"], "both")
         self.assertIn("Hello", both[0]["text"])

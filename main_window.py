@@ -13,9 +13,12 @@ from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 from config import (
     OCR_LANGUAGES, OCR_ENGINE, SUPPORTED_TARGET_LANGS, SUPPORTED_SOURCE_LANGS,
     load_user_config, save_user_config, APP_VERSION, DEFAULT_SNAP_WINDOWS,
+    get_ocr_languages,
 )
 from app_paths import resource_path
-from ocr_recognizer import get_ocr_instance, check_engine_available
+from ocr_recognizer import (
+    get_ocr_instance, check_engine_available, resolve_ocr_engine,
+)
 from translator import get_translator_instance, TranslationError
 from subtitle import translate_segments
 from pages.home_page import HomePage
@@ -244,6 +247,10 @@ class MainWindow(FluentWindow):
         self.home.extractRequested.connect(self._on_home_extract)
         self.home.polishRequested.connect(self._on_home_polish)
         self.settings.saved.connect(self._on_settings_saved)
+        # 下载完 EasyOCR 语言模型后配置键没变，saved 里不会重建识别器；
+        # 但「选日语却没日语模型 → 自动回落到 Windows OCR」这个判定必须
+        # 重新做一次，否则刚下的模型看起来没生效。
+        self.settings.ocr_models_changed.connect(self._init_ocr_async)
         self.doc.translateRequested.connect(self._on_doc_translate)
         self.doc.polishRequested.connect(self._on_doc_polish)
         self.av.translateRequested.connect(self._on_av_translate)
@@ -388,6 +395,9 @@ class MainWindow(FluentWindow):
             return
         self._ocr_loading = True
         wanted = self.cfg.get("ocr_engine", OCR_ENGINE)
+        # 识别语言不再写死中英：自动模式下 OCR 层会在结果可疑时换用系统
+        # 已装的日语 / 韩语 / 繁中等语言包重识别择优。
+        languages, auto_language = get_ocr_languages(self.cfg)
         # 高优先级长任务：不会被普通状态覆盖，加载完 clear 自动回落
         self._status_bus.push(
             'ocr_init', "正在准备 OCR 引擎…（首次加载可能要几秒）",
@@ -410,13 +420,22 @@ class MainWindow(FluentWindow):
                             "OCR 引擎都未安装，请在「设置 → OCR 设置」点「安装」",
                             "#e5635f")
                         return
-                self.ocr = get_ocr_instance(OCR_LANGUAGES, engine=engine)
-                # 别用一句笼统的「就绪」盖掉上面的「已切换到备用引擎」
+                # 选了日语等语言但 EasyOCR 只有中 / 英模型时，别拿中文模型
+                # 硬认（假名会变成 '#35妆'）：系统装了对应语言包就直接借用它。
+                resolved = resolve_ocr_engine(engine, languages)
+                if resolved != engine:
+                    engine = resolved
+                    self._sig_status.emit(
+                        "所选语言缺少本地模型，已自动使用系统自带 OCR",
+                        "#eab308")
+                self.ocr = get_ocr_instance(
+                    languages, engine=engine, auto_language=auto_language)
+                # 别用一句笼统的「就绪」盖掉上面的自动切换说明
                 if engine == wanted:
                     self._sig_status.emit("就绪", "#4ade80")
                 else:
                     self._sig_status.emit(
-                        f"就绪（已自动切换到 {engine} 备用引擎）", "#eab308")
+                        f"就绪（已自动切换到 {engine} 引擎）", "#eab308")
             except Exception as exc:
                 self._sig_status.emit(f"OCR 初始化失败：{exc}", "#e5635f")
             finally:
@@ -2145,6 +2164,7 @@ class MainWindow(FluentWindow):
         from hotkeys import get_hotkeys
         old_hotkeys = get_hotkeys(self.cfg)
         old_engine = self.cfg.get("ocr_engine", OCR_ENGINE)
+        old_language = self.cfg.get("ocr_language", "")
         # 设置页切换 / 指定 / 恢复默认模型目录时只改 ocr_model_dir，引擎键
         # 不变；但已加载的 EasyOCR Reader 绑定的是旧目录，光清模块单例不够，
         # 主窗口这个 self.ocr 也必须重建，否则界面说「已切换」而截图翻译
@@ -2167,6 +2187,7 @@ class MainWindow(FluentWindow):
             self.cfg.get("translation_api", DEFAULT_TRANSLATION_API))
         new_engine = self.cfg.get("ocr_engine", OCR_ENGINE)
         new_model_dir = self.cfg.get("ocr_model_dir", "")
+        new_language = self.cfg.get("ocr_language", "")
         new_hotkeys = get_hotkeys(self.cfg)
         if old_hotkeys != new_hotkeys and self._hotkeys is not None:
             # 只重建本应用注册过的钩子，不碰其它模块的键盘监听
@@ -2174,7 +2195,10 @@ class MainWindow(FluentWindow):
         # 窗口内快捷键（如主页 Ctrl+Enter 翻译）由 QShortcut 注册，不归
         # HotkeyManager 管；配置一变就重建，用户不用重启程序。
         self.home.refresh_shortcuts()
-        if old_engine != new_engine or old_model_dir != new_model_dir:
+        # 识别语言变了也要让主窗口重建识别器：旧实例粘着上次探测出的语言，
+        # 且 OCR 扫描缓存里存的是旧语言的结果。
+        if (old_engine != new_engine or old_model_dir != new_model_dir
+                or old_language != new_language):
             self._init_ocr_async()
         # 实时字幕运行中改了相关设置：引擎用的是启动时的配置快照，需停止后
         # 重新开启才生效，给出明确提示，避免用户以为改了没反应

@@ -561,7 +561,13 @@ def normalize_groups(groups, img_w, img_h):
 # 这里按「字符显示宽度」把行宽分摊给每个词，坐标是近似值但足够点选。
 # 坐标系与输入一致（像素或 0~1 归一化都成立，分摊是线性的）。
 
-_ASCII_INNER = "._-'/:"
+# 词内符号：网址 / 邮箱 / 版本号 / 路径里的这些字符都属于同一个「词」。
+# 以前只认 "._-'/: "，其余 ? = & @ # % + ~ , ; ( ) [ ] { } ! * 会被当成
+# 独立的「不可点标点」直接丢掉，"a.com/?x=1&y=2" 提取出来就残了。
+# 网址 / 路径 / 代码里常见的可打印 ASCII 符号都算「词内字符」。
+# 少了 $ | ` ^ < > " \ 时，"a$b" 会被拆成 "a" 与附着块 "$b"，汇总时
+# 又可能误补一个空格变成 "a $b"（第 27 轮实测复现）。
+_ASCII_INNER = "._-'/:?&=@#%+~,;()[]{}!*" + "$|`^<>\"\\"
 _CJK_RUN_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
 
 
@@ -573,8 +579,9 @@ def _display_weight(text):
 def _tokenize_words(text, max_cjk=2):
     """返回 [(片段, 权重, 是否是可点的词)]。
 
-    英文按单词（允许内部 . - ' 等，如 e-mail / 3.14 / don't），中文连续串
-    按 max_cjk 个字一组；空格与标点只占宽度、不生成可点标签。
+    英文按单词（允许内部 . - ' / : ? = & 等，如网址 / 邮箱 / 3.14 / don't），
+    中文连续串按 max_cjk 个字一组；空格与标点占宽度、不单独生成可点标签，
+    但由 split_line_to_words 附着到相邻词上，绝不从文本里消失。
     """
     tokens = []
     i = 0
@@ -605,9 +612,9 @@ def _tokenize_words(text, max_cjk=2):
             while j < n and text[j].isascii() and (
                     text[j].isalnum() or text[j] in _ASCII_INNER):
                 j += 1
-            raw = text[i:j]
-            word = raw.rstrip(_ASCII_INNER) or raw
-            tokens.append((word, max(1, j - i), True))
+            # 不再 rstrip 词尾符号：以前 "Cancel!" 会变成 "Cancel"、
+            # "3.14." 会变成 "3.14"，提取结果悄悄少了标点。
+            tokens.append((text[i:j], max(1, j - i), True))
             i = j
             continue
         tokens.append((ch, 1, False))
@@ -616,7 +623,12 @@ def _tokenize_words(text, max_cjk=2):
 
 
 def split_line_to_words(block, max_cjk=2):
-    """把一个行块切成词块，按显示宽度比例分摊 x / w，y / h 保持不变。"""
+    """把一个行块切成词块，按显示宽度比例分摊 x / w，y / h 保持不变。
+
+    空格与标点不单独成 chip（否则点选时会出现一堆没意义的标点标签），
+    而是附着到相邻词块的 text 上：汇总时能原样还原
+    "https://a.com/?x=1&y=2"，以前这些符号会被直接丢掉。
+    """
     text = str(block.get("text") or "").strip()
     if not text:
         return []
@@ -628,29 +640,85 @@ def split_line_to_words(block, max_cjk=2):
     total = sum(t[1] for t in tokens) or 1
     out = []
     cum = 0.0
+    pending = ""
+    pending_w = 0.0
     for token, weight, is_word in tokens:
-        if is_word and token.strip():
-            out.append({
-                "text": token,
-                "x": x + w * cum / total,
-                "y": y,
-                "w": max(w * 0.005, w * weight / total),
-                "h": h,
-            })
+        if not is_word:
+            pending += token
+            pending_w += weight
+            cum += weight
+            continue
+        start = cum - pending_w      # 含前导空格 / 标点
+        out.append({
+            "text": pending + token,
+            "x": x + w * start / total,
+            "y": y,
+            "w": max(w * 0.005, w * (weight + pending_w) / total),
+            "h": h,
+            # 标记「这是按原文切片拼出来的」：words_to_text 直接连接，
+            # 不再靠字符类别猜要不要补空格，任何符号都能逐字还原。
+            "glue": True,
+        })
+        pending, pending_w = "", 0.0
         cum += weight
+    if pending:
+        if out:
+            # 行尾标点 / 空格并进最后一个词块
+            out[-1]["text"] += pending
+            out[-1]["w"] += w * pending_w / total
+        else:
+            # 整块都是标点：Windows OCR 可能单独给出 "." / "://" 这样的
+            # word，保留成一个不可点块，别让符号凭空消失。
+            out.append({
+                "text": pending,
+                "x": x + w * (cum - pending_w) / total,
+                "y": y,
+                "w": max(w * 0.005, w * pending_w / total),
+                "h": h,
+                "punct": True,
+                "glue": True,
+            })
     return out
 
 
 def blocks_to_words(blocks, max_cjk=2):
-    """把任意引擎的行块统一成可点选的词块，并标出所属视觉行 row。"""
+    """把任意引擎的行块统一成可点选的词块，并标出所属视觉行 row。
+
+    Windows OCR 有时会把网址拆成 "https" / "://" / "www" / "." 等多个
+    word；纯标点块若独立留着，用户只点选文字词时仍然会丢符号。这里把
+    它附着到相邻词块上，保证按 x 拼回来还是完整原文。
+    """
     out = []
+    pending = []
     for b in blocks or []:
         words = split_line_to_words(b, max_cjk)
         if not words:
             continue
+        if len(words) == 1 and words[0].get("punct"):
+            pending.append(words[0])
+            continue
+        if pending:
+            first = words[0]
+            lead = "".join(p["text"] for p in pending)
+            left = min([first["x"]] + [p["x"] for p in pending])
+            right = max([first["x"] + first["w"]]
+                        + [p["x"] + p["w"] for p in pending])
+            first["text"] = lead + first["text"]
+            first["x"] = left
+            first["w"] = right - left
+            pending = []
         for word in words:
             word["row"] = 0
             out.append(word)
+    if pending and out:
+        last = out[-1]
+        last["text"] += "".join(p["text"] for p in pending)
+        last["w"] = max(last["w"],
+                        max(p["x"] + p["w"] for p in pending) - last["x"])
+    elif pending:
+        for w in pending:
+            w["row"] = 0
+            out.append(w)
     out.sort(key=lambda b: (b["y"], b["x"]))
     row = -1
     last_cy = None
@@ -665,9 +733,29 @@ def blocks_to_words(blocks, max_cjk=2):
     return out
 
 
-def words_to_text(words, selected=None):
-    """按行拼接词块文本；CJK 相邻不加空格，英文之间加空格。
+_ATTACH_RE = re.compile(
+    r"[\s.,;:!?/\\+=&@#%_\-'()\[\]{}*~$|`^<>\"，。！？；：、（）【】《》…—·「」『』“”‘’]")
 
+
+def _needs_join_space(prev, nxt):
+    """词块文本已经带着原文里的空格 / 标点时直接连接，别再补空格。
+
+    早期实现无条件给相邻 ASCII 词加空格，把 "www.douyin.com" 拼成
+    "www douyin com"；现在标点由 split_line_to_words 附着在词块上，
+    只有纯粹的「词 + 词」才需要补空格（兼容手工构造的词块）。
+    """
+    if not prev or not nxt:
+        return False
+    return not (_ATTACH_RE.match(prev[-1]) or _ATTACH_RE.match(nxt[0]))
+
+
+def words_to_text(words, selected=None):
+    """按行拼接词块文本；原文里的空格 / 标点原样保留。
+
+    带 glue 标记的词块（split_line_to_words 产出）是「按原文切片的连续
+    片段」，直接连接即可逐字还原，不必再按字符类别猜要不要补空格——
+    早期那种猜法会把 "a$b" 拼成 "a $b"。只有手工构造 / OCR 原生的纯
+    词块才走 _needs_join_space 的老逻辑。
     selected 为索引集合时只拼接被选中的词；None 表示全部。
     """
     rows = {}
@@ -675,15 +763,28 @@ def words_to_text(words, selected=None):
         if selected is not None and i not in selected:
             continue
         rows.setdefault(int(word.get("row", 0)), []).append(
-            (float(word.get("x", 0)), str(word.get("text", ""))))
+            (float(word.get("x", 0)), str(word.get("text", "")),
+             bool(word.get("glue"))))
     lines = []
     for row in sorted(rows):
         parts = sorted(rows[row])
         line = ""
-        for _x, text in parts:
+        for _x, text, glue in parts:
             if not text:
                 continue
-            line = _join_lines(line, text) if line else text
+            if not line:
+                # 每行第一个输出词块去掉「附着的前导空格」：用户只点选
+                # 中间某个词时，复制出来的文本不该以空格开头；后续词块
+                # 仍原样保留空格，保证全选时能逐字还原原文。
+                line = text.lstrip(" \t")
+                if not line:
+                    continue
+            elif glue:
+                line += text
+            elif _needs_join_space(line, text):
+                line = _join_lines(line, text)
+            else:
+                line += text
         if line:
             lines.append(line)
     return "\n".join(lines)

@@ -19,6 +19,7 @@ from config import (
     DEFAULT_CACHE_SETTINGS, DEFAULT_SUBTITLE_SETTINGS,
     SUBTITLE_AUDIO_SOURCES, SUBTITLE_ENGINES, SUBTITLE_DISPLAY_MODES,
     TRANSLATION_APIS, FREE_APIS, FREE_API_KEY_FIELDS, OCR_ENGINE,
+    OCR_LANGUAGE_PRESETS, DEFAULT_OCR_LANGUAGE,
     SUPPORTED_OCR_ENGINES, get_asr_settings, get_cache_settings,
     get_live_settings,
     get_subtitle_settings, load_user_config, save_user_config, APP_VERSION,
@@ -32,8 +33,10 @@ from hotkeys import (DEFAULT_HOTKEYS, HOTKEY_ACTIONS,
                      get_hotkeys, normalize, reserved_conflicts)
 from user_messages import friendly_install_error, friendly_model_error
 from task_center import TASK_CENTER
+from pages.ocr_model_dialog import OCRModelDownloadDialog
 import result_cache
 import ui_feedback
+import ocr_model_download
 
 
 def _safe_int(cfg, key, default):
@@ -244,6 +247,9 @@ class _NavItem(QFrame):
 
 class SettingsPage(QWidget):
     saved = Signal()
+    # 下载完 EasyOCR 语言模型后：配置键没变，主窗口也必须以新模型重新
+    # 判定引擎（原来「选日语但没有日语模型」会自动切 Windows OCR）。
+    ocr_models_changed = Signal()
     _sig_install_progress = Signal(str)
     _sig_install_result = Signal(bool, str)
     _sig_polish_test = Signal(bool, str)
@@ -1543,13 +1549,36 @@ class SettingsPage(QWidget):
         misnamed = detect.get('misnamed_files') or []
         fixable = {new for _old, new in misnamed}
         if detect['ready']:
+            # 显示「本机已下载的全部语言」而不是只看当前中英预设：用户刚
+            # 下载了日文模型，状态栏必须能看到它，不能因为当前预设是中英
+            # 就把日文藏起来，让人以为白下了。
+            all_ready = ocr_models.installed_languages(
+                detect['resolved_dir'])
+            ready_langs = all_ready or detect['available_languages']
             names = "、".join(ocr_models.language_label(lang)
-                             for lang in detect['available_languages'])
-            prefix = f"✅ 已可离线识别（{names}）· "
-            color = ui_theme.COLOR_OK
+                             for lang in ready_langs)
+            engine = self._current_ocr_engine()
+            if engine != 'easy':
+                # Windows 系统自带 OCR 根本不读 .pth：这里以前照样打 ✅
+                # 「已可离线识别」，用户切到 EasyOCR 才发现模型一直没被用。
+                prefix = f"📦 本地模型已就位（{names}）· "
+                color = ui_theme.COLOR_WARN
+                # summary 里那段「已可离线识别」同样不能用，换成如实说明
+                summary = (
+                    f"共 {len(detect.get('files') or {})} 个文件，占用 "
+                    + ocr_models.human_size(detect.get('total_bytes', 0))
+                    + "；当前是 Windows 系统自带 OCR，不会读取这些 .pth，"
+                      "把「OCR 引擎」切到 EasyOCR 并装好组件后才会生效")
+            else:
+                prefix = f"✅ 已可离线识别（{names}）· "
+                color = ui_theme.COLOR_OK
+                # model_status_suffix 里还有一句一模一样的话，截掉避免
+                # 「✅ 已可离线识别（A）· 共 3 个…已可离线识别（A）」复读机
+                if '，已可离线识别' in summary:
+                    summary = summary.split('，已可离线识别', 1)[0]
             optional = [n for n in (detect.get('optional_missing') or [])
                         if n not in split_files and n not in fixable]
-            if optional:
+            if optional and engine == 'easy':
                 prefix += f"可选再补 {len(optional)} 个文件支持其它语言 · "
             if misnamed:
                 sample = misnamed[0]
@@ -1590,9 +1619,15 @@ class SettingsPage(QWidget):
                           "默认目录；补齐文件或改回默认即可。\n")
         else:
             custom_tip = ""
+        engine_tip = (
+            "当前引擎：Windows 系统自带 OCR —— 不会读取下面目录里的 .pth。"
+            "要启用本地模型，请把「OCR 引擎」切到 EasyOCR 并装好引擎组件"
+            "（可点「下载语言模型…」里的切换按钮一键完成）。\n"
+            if self._current_ocr_engine() != 'easy' else "")
         self.ocr_model_label.setToolTip(
             "当前程序实际读取的模型目录（每台电脑不同，请用按钮定位）：\n"
             + detect['resolved_dir'] + "\n"
+            + engine_tip
             + custom_tip
             + "目录：点「打开模型文件夹」查看，或点「复制路径」取得本机实际目录"
             "（每台电脑不同，说明里不写死路径）\n"
@@ -1614,8 +1649,14 @@ class SettingsPage(QWidget):
         detect = self._refresh_ocr_models()
         split_files = detect.get('split_files') or []
         if detect['ready']:
+            # 显示「本机已下载的全部语言」而不是只看当前中英预设：用户刚
+            # 下载了日文模型，状态栏必须能看到它，不能因为当前预设是中英
+            # 就把日文藏起来，让人以为白下了。
+            all_ready = ocr_models.installed_languages(
+                detect['resolved_dir'])
+            ready_langs = all_ready or detect['available_languages']
             names = "、".join(ocr_models.language_label(lang)
-                             for lang in detect['available_languages'])
+                             for lang in ready_langs)
             optional = [n for n in (detect.get('optional_missing') or [])
                         if n not in split_files]
             extra = (f"可选再补 {'、'.join(optional)} 支持英文等其它语言"
@@ -1904,11 +1945,259 @@ class SettingsPage(QWidget):
                     "「模型已就绪」只说明文件齐了；模型文件 ≠ 引擎，"
                     "还要先在上方点「安装」把 EasyOCR 引擎装好才能识别，"
                     "装不上可点「改用 Windows 自带 OCR」直接使用。\n"
+                    "现在更简单：点「下载语言模型…」可按语言一键下载官方模型，"
+                    "程序自动校验并放进当前读取目录；若当前引擎是 Windows 系统"
+                    "自带 OCR，下载窗口会提示一键切到 EasyOCR 后才会读取模型。\n"
+                    "这个说明是网络实在不通时的浏览器手动下载保底。\n"
                     "目录请用「打开模型文件夹」按钮定位："
                     "每台电脑都不一样，说明里不写死路径。")
         box.setDetailedText(ocr_models.manual_download_hint())
         box.setIcon(QMessageBox.Icon.Information)
         box.exec()
+
+    def _switch_ocr_engine_to_easy(self):
+        """一键切到 EasyOCR 并立即生效；组件没装好时如实提示，不谎称可用。
+
+        安装包默认引擎是 Windows 系统自带 OCR，它完全不读 .pth。用户按需
+        下完几百 MB 模型却还在用旧引擎，是「看着装好了其实没生效」的典型；
+        这条路径把写盘、下拉同步、单例清理、主窗口重建一次做完。
+        """
+        from PySide6.QtWidgets import QPushButton
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        name = SUPPORTED_OCR_ENGINES.get('easy', '')
+        if not name:
+            return False
+        if not save_user_config({'ocr_engine': 'easy'}):
+            ui_feedback.show_error_bar(
+                self, "切换失败", "无法写入配置文件，OCR 引擎仍是原来的设置",
+                source="OCR 引擎切换")
+            return False
+        combo = getattr(self, 'ocr_engine_combo', None)
+        if combo is not None:
+            combo.blockSignals(True)
+            combo.setCurrentText(name)
+            combo.blockSignals(False)
+        try:
+            from ocr_recognizer import reset_ocr_instance
+            reset_ocr_instance()
+        except Exception:
+            pass
+        self._cfg = load_user_config()
+        self._saved_cfg = dict(self._cfg)
+        # saved 里主窗口会比较新旧引擎并重建识别器；这里不再额外发
+        # ocr_models_changed，避免同一次切换重建两次模型。
+        self.saved.emit()
+        self._refresh_ocr_status()
+        self._refresh_ocr_models()
+        try:
+            from ocr_recognizer import check_engine_available
+            ready = check_engine_available('easy')
+        except Exception:
+            ready = False
+        if ready:
+            InfoBar.success(
+                "已切换到 EasyOCR",
+                "本地模型现在会被读取；刚下载的语言模型即刻生效，无需重启",
+                duration=7000, position=InfoBarPosition.TOP, parent=self)
+        else:
+            bar = InfoBar.warning(
+                "已切换到 EasyOCR，还差引擎组件",
+                "引擎配置已保存，但这台机器还没装好 EasyOCR 组件；"
+                "请点「安装」，装完才能读取本地模型。模型文件不会被删除。",
+                duration=14000, position=InfoBarPosition.TOP, parent=self)
+            btn = QPushButton("安装组件", bar)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _install(_checked=False, target=bar):
+                try:
+                    target.close()
+                except Exception:
+                    pass
+                self._install_ocr_engine()
+
+            btn.clicked.connect(_install)
+            bar.addWidget(btn)
+        return True
+
+    def _on_download_dialog_engine_change(self):
+        """下载窗口里点「切换到 EasyOCR」：由设置页统一写盘并同步两处 UI。"""
+        self._switch_ocr_engine_to_easy()
+        dlg = getattr(self, '_ocr_model_dialog', None)
+        if dlg is not None:
+            dlg._cfg = dict(self._cfg)
+            try:
+                dlg.sync_engine_notice()
+            except Exception:
+                pass
+
+    def _show_ocr_model_download(self):
+        """「下载语言模型…」：非模态窗口，下载中可以继续看其它设置。"""
+        dlg = getattr(self, '_ocr_model_dialog', None)
+        if dlg is None:
+            dlg = OCRModelDownloadDialog(dict(self._cfg), self.window())
+            dlg.download_finished.connect(self._on_ocr_models_downloaded)
+            dlg.engine_changed.connect(self._on_download_dialog_engine_change)
+            self._ocr_model_dialog = dlg
+        else:
+            dlg._cfg = dict(self._cfg)
+        # 下载进行中别重建表格：后台线程持有的是点击那一刻的选中项，
+        # 此时刷新只会把勾选状态打乱，让用户以为选择丢了。
+        if getattr(dlg, '_busy', False):
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        try:
+            dlg.refresh_rows()
+            dlg.sync_engine_notice()
+        except Exception as exc:
+            ui_feedback.show_error_bar(
+                self, "无法读取模型状态", str(exc),
+                actions=[("手动下载说明", self._show_ocr_manual_hint)],
+                source="OCR 语言模型下载")
+            return
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _suggest_language_key(self, installed):
+        """下载的是别的语言时，给一条「一键切过去」的快捷操作。
+
+        共用模型（latin_g2.pth 覆盖法/德/西/葡/意/越）不猜用户想用哪种，
+        只提示手动选，避免把识别语言切错。
+        """
+        from config import OCR_LANGUAGE_PRESETS, DEFAULT_OCR_LANGUAGE
+        downloaded = set(ocr_model_download.languages_for_files(installed))
+        if not downloaded:
+            return None
+        current = str(self._cfg.get('ocr_language') or DEFAULT_OCR_LANGUAGE)
+        current_langs = OCR_LANGUAGE_PRESETS.get(current, ('', []))[1]
+        # 下的是英文模型、当前预设已含英文时别建议切成「纯英文」：
+        # 那反而会让中文识别变差。只有新增语言没被当前预设覆盖才提示。
+        if current_langs and all(code in current_langs
+                                 for code in downloaded):
+            return None
+        for _name, code in ocr_model_download.single_language_files(installed):
+            for key, (label, langs) in OCR_LANGUAGE_PRESETS.items():
+                if key != 'auto' and langs and langs[0] == code:
+                    return key, label
+        return None
+
+    def _apply_ocr_language_key(self, key):
+        """信息条上的「立即切换」：写盘 + 同步下拉 + 重建识别器。"""
+        from config import OCR_LANGUAGE_PRESETS
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        if key not in OCR_LANGUAGE_PRESETS:
+            return
+        if not save_user_config({'ocr_language': key}):
+            ui_feedback.show_error_bar(
+                self, "切换失败", "无法写入配置文件，识别语言没有改变",
+                source="OCR 识别语言")
+            return
+        self._cfg = load_user_config()
+        self._saved_cfg = dict(self._cfg)
+        combo = getattr(self, 'ocr_language_combo', None)
+        if combo is not None:
+            index = combo.findData(key)
+            if index >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(index)
+                combo.blockSignals(False)
+        try:
+            from ocr_recognizer import reset_ocr_instance
+            reset_ocr_instance()
+        except Exception:
+            pass
+        # saved 信号里主窗口会比较新旧语言并重建 OCR；别的页面也同步配置
+        self.saved.emit()
+        InfoBar.success(
+            "识别语言已切换",
+            "现在使用「" + OCR_LANGUAGE_PRESETS[key][0]
+            + "」，刚下载的模型已生效，无需重启",
+            duration=5000, position=InfoBarPosition.TOP, parent=self)
+
+    def _on_ocr_models_downloaded(self, installed, completed=True):
+        """本次下载结束：刷新统计、清掉旧单例，并让主窗口重新判定引擎。
+
+        这一步不能省：用户选了日语但没有日语模型时，启动时会自动回落到
+        Windows OCR；模型下完若不重建，截图翻译还在用旧引擎，看起来就像
+        「下了模型没效果」。部分成功 / 取消时同样要刷新，只是提示语气不同。
+        """
+        import ocr_models
+        from PySide6.QtWidgets import QPushButton
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        installed = list(installed or [])
+        try:
+            from ocr_recognizer import reset_ocr_instance
+            reset_ocr_instance()
+        except Exception:
+            pass
+        self._after_ocr_model_change()
+        self.ocr_models_changed.emit()
+        ready = ocr_models.installed_languages(
+            ocr_models.detect_local_models()['resolved_dir'])
+        engine = self._current_ocr_engine()
+        text = ("本次已装好 " + ("、".join(installed) or "（无需重下）")
+                + "，模型已放进当前读取目录；"
+                + ("本机已备齐：" + "、".join(
+                    ocr_models.language_label(code) for code in ready)
+                   if ready else "还需要文字检测模型")
+                + "。识别器已重建，升级不会删除这些文件。")
+        if not completed:
+            text += "其余文件未下载完，详见下载窗口，可稍后续传。"
+        if engine != 'easy':
+            # 默认引擎就是 Windows 系统自带 OCR：绝不能弹「已就绪」让用户
+            # 以为刚下的几百 MB 已经在用，它根本不读 .pth。
+            text += (" 但当前引擎是 Windows 系统自带 OCR，不会读取这些 .pth；"
+                     "点右侧按钮切到 EasyOCR 并装好引擎组件后才会生效。")
+            bar = InfoBar.warning(
+                "模型已下载，当前引擎还不会读取", text, duration=15000,
+                position=InfoBarPosition.TOP, parent=self)
+            btn = QPushButton("切换到 EasyOCR", bar)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip("保存引擎设置、重建识别器，让刚下载的模型立即生效")
+
+            def _switch_engine(_checked=False, target=bar):
+                try:
+                    target.close()
+                except Exception:
+                    pass
+                self._switch_ocr_engine_to_easy()
+                dlg = getattr(self, '_ocr_model_dialog', None)
+                if dlg is not None:
+                    dlg._cfg = dict(self._cfg)
+                    try:
+                        dlg.sync_engine_notice()
+                    except Exception:
+                        pass
+
+            btn.clicked.connect(_switch_engine)
+            bar.addWidget(btn)
+            return
+        if completed:
+            bar = InfoBar.success(
+                "语言模型已就绪", text, duration=9000,
+                position=InfoBarPosition.TOP, parent=self)
+        else:
+            bar = InfoBar.warning(
+                "部分语言模型已安装", text, duration=12000,
+                position=InfoBarPosition.TOP, parent=self)
+        target = self._suggest_language_key(installed)
+        if target:
+            key, label = target
+            btn = QPushButton("切换到" + label, bar)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip("立即把「识别语言」切到刚下载的语言并保存生效")
+
+            def _switch(_checked=False, wanted=key):
+                try:
+                    bar.close()
+                except Exception:
+                    pass
+                self._apply_ocr_language_key(wanted)
+
+            btn.clicked.connect(_switch)
+            bar.addWidget(btn)
 
     def _show_ocr_download_menu(self):
         """其它 OCR 模型 / 引擎的官方获取入口。
@@ -1921,6 +2210,12 @@ class SettingsPage(QWidget):
         import ocr_models
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
+        # 首选：程序内直接下载（自动校验、自动放进模型目录）。下面的官方
+        # 链接保留给「网络实在不通、想用浏览器 / 下载工具」的用户。
+        in_app = menu.addAction(
+            "软件内下载 EasyOCR 语言模型…（自动校验并放入模型目录）")
+        in_app.triggered.connect(self._show_ocr_model_download)
+        menu.addSeparator()
         for label, url, kind in ocr_models.download_menu_items():
             action = menu.addAction(label)
             action.triggered.connect(
@@ -1928,8 +2223,9 @@ class SettingsPage(QWidget):
                     self._on_ocr_download_link(u, k))
         menu.addSeparator()
         for text in (
-                "✅ 下载完请点「导入本地模型」，或拖进「打开模型文件夹」",
-                "📋 当前版本未内置该引擎，仅供了解，下载后还不能使用",
+                "推荐：点「下载语言模型…」在程序内一键下载，进度可见、可取消",
+                "网页下载完请点「导入本地模型」，或拖进「打开模型文件夹」",
+                "当前版本未内置 RapidOCR / PaddleOCR / Tesseract，仅选型参考",
                 "放进模型目录后，升级软件不会删除，无需重新下载"):
             note = menu.addAction(text)
             note.setEnabled(False)
@@ -1945,7 +2241,8 @@ class SettingsPage(QWidget):
                 self, "已打开下载页",
                 "文件会保存在浏览器下载目录，不会自动进入程序。下载完请点"
                 "「导入本地模型」，或把文件拖进「打开模型文件夹」；放进模型"
-                "目录后升级仍会保留，无需重下。",
+                "目录后升级仍会保留，无需重下。想省事可关掉网页，改点"
+                "「下载语言模型…」让程序直接下载并校验。",
                 duration=9000)
         else:
             ui_feedback.show_info_bar(
@@ -1969,6 +2266,40 @@ class SettingsPage(QWidget):
                 break
         section.add("OCR 引擎:", self.ocr_engine_combo,
                     tip="选择文字识别引擎，切换后需保存生效")
+
+        # 识别语言：以前写死中英，截日文时中文引擎会把假名整批丢掉
+        # （'今日も一緒に頑張ろうね！' → '今日一緒頑張！'）。
+        self.ocr_language_combo = QComboBox()
+        self.ocr_language_combo.setMinimumContentsLength(24)
+        self.ocr_language_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        try:
+            from ocr_recognizer import windows_has_language as _has_lang
+        except Exception:
+            def _has_lang(_code):
+                return False
+        _LANG_TAGS = {'ja': 'ja', 'ko': 'ko', 'zh_tra': 'zh-hant',
+                      'en': 'en', 'fr': 'fr', 'de': 'de', 'es': 'es',
+                      'ru': 'ru', 'pt': 'pt', 'it': 'it', 'ar': 'ar',
+                      'th': 'th', 'vi': 'vi'}
+        for key, (label, _langs) in OCR_LANGUAGE_PRESETS.items():
+            mark = ''
+            if key in _LANG_TAGS and _has_lang(_LANG_TAGS[key]):
+                mark = '  · 系统自带'
+            self.ocr_language_combo.addItem(label + mark, key)
+        current_language = str(
+            self._cfg.get('ocr_language') or DEFAULT_OCR_LANGUAGE)
+        lang_index = self.ocr_language_combo.findData(current_language)
+        self.ocr_language_combo.setCurrentIndex(max(0, lang_index))
+        section.add(
+            "识别语言:", self.ocr_language_combo,
+            tip="默认「自动识别」：常规中文 / 英文照常用当前引擎；一旦结果像"
+                "日文、韩文或繁体，会自动改用系统已装的对应语言包重识别并"
+                "选择更好的结果，无需手动切换。\n"
+                "   标有「系统自带」的语言零下载即可使用；没有该标记的语言"
+                "若用 EasyOCR，需要先下载对应模型（见下方「本地模型」）。\n"
+                "   截日文效果差时，也可以直接手动选「日语 + 英文」。"
+                "切换后点保存立即生效，无需重启。")
 
         # 与字幕页「本地模型」下拉同一交互：导入 / 指定过的模型目录立刻
         # 出现在下拉里，选中即切换识别器读取的目录，不用再靠猜路径。
@@ -2003,6 +2334,10 @@ class SettingsPage(QWidget):
             "已下载的文件下次自动续传。\n"
             "   网络不好时可点「手动下载说明」自己下模型：只识别中文只需"
             "「检测模型 + 简体中文」两个 .pth 文件，缺的英文模型不会联网拖累。\n"
+            "   要识别日文 / 韩文 / 繁中 / 法德西葡意越 / 俄文等：点"
+            "「下载语言模型…」在程序内按语言勾选下载，程序会从官方地址取包、"
+            "校验 md5 后放进当前读取目录（可取消、可续传），下完即重建识别器；"
+            "也可以点「下载 / 了解更多」打开官方页用浏览器下载再导入。\n"
             "   放进模型文件夹后点「检测本地模型」即可离线识别；"
             "若提示缺少组件，请先点「安装」装好 EasyOCR 引擎。\n"
             "   模型与已装组件都放在用户数据目录，覆盖升级 / 一键升级后"
@@ -2078,6 +2413,31 @@ class SettingsPage(QWidget):
             model_lay.addWidget(btn)
         model_lay.addStretch(1)
         section.add_row(model_row)
+
+        # 其它语言识别模型：软件内直接下载（不随安装包分发、下完自动生效）。
+        # 单独一行 + 主按钮，既不和上面 4 个辅助按钮挤，也一眼能找到。
+        lang_row = QWidget(self)
+        lang_lay = QHBoxLayout(lang_row)
+        lang_lay.setContentsMargins(0, 0, 0, 0)
+        lang_lay.setSpacing(12)
+        self.ocr_lang_download_btn = QPushButton("下载语言模型…", lang_row)
+        self.ocr_lang_download_btn.setProperty("kind", "primary")
+        self.ocr_lang_download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ocr_lang_download_btn.setToolTip(
+            "一键下载 EasyOCR 官方各语言识别模型：日文 / 韩文 / 繁中 / 英文 / "
+            "法德西葡意越 / 俄文 / 阿拉伯文 / 泰文 + 文字检测模型；"
+            "自动校验 md5 并放进当前读取目录，可取消、可续传")
+        self.ocr_lang_download_btn.clicked.connect(
+            self._show_ocr_model_download)
+        lang_lay.addWidget(self.ocr_lang_download_btn)
+        lang_note = QLabel(
+            "日文、韩文等语言需要各自的官方模型；点左边按语言勾选下载，"
+            "下完可直接切到对应「识别语言」，不用自己去官网找 .pth 文件。",
+            lang_row)
+        lang_note.setObjectName("caption")
+        lang_note.setWordWrap(True)
+        lang_lay.addWidget(lang_note, 1)
+        section.add_row(lang_row)
 
         self.ocr_model_label = QLabel()
         self.ocr_model_label.setObjectName("caption")
@@ -2961,6 +3321,16 @@ class SettingsPage(QWidget):
         else:
             self._api_container.setVisible(False)
 
+    def _current_ocr_engine(self):
+        """当前实际选中的引擎；构造期下拉还没建好时回落到配置快照。
+
+        模型是否「会被读取」完全由它决定：Windows 系统自带 OCR 不读 .pth，
+        这时说「已可离线识别」是误导，也会让刚下载的模型看起来白下了。
+        """
+        if getattr(self, 'ocr_engine_combo', None) is None:
+            return str(self._cfg.get('ocr_engine') or OCR_ENGINE)
+        return self._get_selected_engine_key()
+
     def _get_selected_engine_key(self):
         display_name = self.ocr_engine_combo.currentText()
         for key, name in SUPPORTED_OCR_ENGINES.items():
@@ -3025,8 +3395,9 @@ class SettingsPage(QWidget):
                 text = ("✅ EasyOCR 引擎已安装，本地模型可离线识别"
                         "（不会再联网下载）")
             elif engine == 'easy':
-                text = ("✅ EasyOCR 引擎已安装；首次识别会下载模型，"
-                        "可点「导入本地模型…」改用本地文件")
+                text = ("✅ EasyOCR 引擎已安装；本地模型还不齐，"
+                        "点「下载语言模型…」一键下载（或「导入本地模型…」"
+                        "放入已有文件），别等首次识别时联网下")
             else:
                 text = "✅ 已安装（Windows 系统自带 OCR，开箱可用、零下载）"
             color = "#4ade80"
@@ -3063,6 +3434,31 @@ class SettingsPage(QWidget):
                 color = "#e5635f"
             self.ocr_install_btn.setVisible(True)
             self.ocr_install_btn.setText("安装")
+        # Windows 系统自带 OCR 只认系统装过的语言包：选了日语却没有日语包
+        # 时识别会悄悄变差，状态栏必须提前说清楚该装语言包还是换引擎。
+        if engine == 'windows':
+            preset_win_tag = {
+                'zh_en': 'zh-cn', 'zh_tra': 'zh-hant', 'en': 'en',
+                'ja': 'ja', 'ko': 'ko', 'fr': 'fr', 'de': 'de', 'es': 'es',
+                'ru': 'ru', 'pt': 'pt', 'it': 'it', 'ar': 'ar',
+                'th': 'th', 'vi': 'vi',
+            }
+            cfg = getattr(self, '_cfg', None)
+            lang_key = (str(cfg.get('ocr_language')
+                            or DEFAULT_OCR_LANGUAGE)
+                        if isinstance(cfg, dict) else '')
+            tag = preset_win_tag.get(lang_key)
+            if tag:
+                try:
+                    from ocr_recognizer import windows_has_language
+                    has_pack = windows_has_language(tag)
+                except Exception:
+                    has_pack = True       # 探测不了就别乱报缺包
+                if not has_pack:
+                    label = OCR_LANGUAGE_PRESETS[lang_key][0]
+                    text += (f"；⚠ 系统未安装「{label}」语言包，请到 Windows "
+                             "设置里安装，或切到 EasyOCR 并下载对应模型")
+                    color = "#eab308"
         self.ocr_status_label.setText(text)
         self.ocr_status_label.setStyleSheet(f"color: {color};")
         return need_restart
@@ -3401,11 +3797,20 @@ class SettingsPage(QWidget):
         self._cfg["subtitle_click_through"] = (
             self.subtitle_through_check.isChecked())
 
-        # OCR 引擎
+        # OCR 引擎 / 识别语言
         old_engine = self._cfg.get("ocr_engine", OCR_ENGINE)
         new_engine = self._get_selected_engine_key()
+        old_language = str(
+            self._cfg.get("ocr_language") or DEFAULT_OCR_LANGUAGE)
+        new_language = str(
+            self.ocr_language_combo.currentData() or DEFAULT_OCR_LANGUAGE)
         if old_engine != new_engine:
             self._cfg["ocr_engine"] = new_engine
+        if old_language != new_language:
+            self._cfg["ocr_language"] = new_language
+        if old_engine != new_engine or old_language != new_language:
+            # 语言 / 引擎变了必须清掉单例与扫描缓存，否则旧实例粘着上次
+            # 探测出的语言，界面说已切换而识别仍用旧语言。
             try:
                 from ocr_recognizer import reset_ocr_instance
                 reset_ocr_instance()
@@ -3516,6 +3921,9 @@ class SettingsPage(QWidget):
         default_engine_name = SUPPORTED_OCR_ENGINES.get(OCR_ENGINE, "")
         if default_engine_name:
             self.ocr_engine_combo.setCurrentText(default_engine_name)
+        lang_idx = self.ocr_language_combo.findData(DEFAULT_OCR_LANGUAGE)
+        if lang_idx >= 0:
+            self.ocr_language_combo.setCurrentIndex(lang_idx)
 
         # 全局清空、窗口内恢复默认组合；保存时必须真的把值写回配置
         defaults = default_hotkeys()

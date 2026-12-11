@@ -37,8 +37,10 @@ HIDDEN_IMPORTS = [
     "format_convert", "doc_parser", "office_bridge", "convert_libs",
     "resize_util", "batch_transcribe", "batch_dialog", "flow_layout",
     "pages", "pages.home_page", "pages.doc_page",
-    "pages.av_page", "pages.settings_page", "user_messages", "cancelable",
-    "ocr_models", "diagnostics", "status_bus", "task_center", "ui_theme",
+    "pages.av_page", "pages.settings_page", "pages.ocr_model_dialog",
+    "user_messages", "cancelable",
+    "ocr_models", "ocr_model_download", "diagnostics", "status_bus",
+    "task_center", "ui_theme",
     "ui_feedback", "onboarding", "command_palette", "window_snapper",
     "result_cache",
     # 第三方

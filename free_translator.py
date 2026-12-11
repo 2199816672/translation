@@ -31,6 +31,27 @@ _LANG_MAP_MYMEMORY = {
     "ja": "ja", "ko": "ko", "fr": "fr", "de": "de", "es": "es", "ru": "ru",
 }
 
+# MyMemory 不支持源语言自动检测：'auto' 会被硬当成英语，日文文本按英语源
+# 翻译结果很差。按文字脚本给出具体语言码即可。Bing / Google 等支持
+# auto-detect 的通道仍走自己的自动检测，不受这里影响。
+_SOURCE_SCRIPT_RULES = (
+    (re.compile(r"[\u3040-\u30ff]"), "ja"),      # 平假名 / 片假名
+    (re.compile(r"[\uac00-\ud7af]"), "ko"),      # 谚文
+    (re.compile(r"[\u0400-\u04ff]"), "ru"),      # 西里尔字母
+    (re.compile(r"[\u3400-\u9fff]"), "zh-CN"),   # 汉字（假名优先，故排后面）
+)
+
+
+def detect_source_language(text):
+    """按文字脚本推断源语言；判不出来返回 'auto' 交给引擎自己处理。"""
+    t = str(text or "")
+    if not t:
+        return "auto"
+    for pattern, lang in _SOURCE_SCRIPT_RULES:
+        if pattern.search(t):
+            return lang
+    return "en" if re.search(r"[A-Za-z]", t) else "auto"
+
 
 def _split_text(text, max_len):
     parts, cur = [], ""
@@ -177,7 +198,15 @@ class MyMemoryFreeTranslator:
     def translate(self, text, from_lang="auto", to_lang="zh-CN"):
         if not text or not text.strip():
             return ""
-        src = _LANG_MAP_MYMEMORY.get(from_lang, "en")
+        # MyMemory 把 "auto" 当英语，日文 / 韩文会按错误的源语言翻译。
+        # 只在用户没指定源语言时按脚本推断；推断结果等于目标语言时保持
+        # 原行为，避免「中文 → 中文」被强行指定成同语言对。
+        effective = from_lang
+        if effective == "auto":
+            guessed = detect_source_language(text)
+            if guessed != "auto" and guessed != to_lang:
+                effective = guessed
+        src = _LANG_MAP_MYMEMORY.get(effective, "en")
         results = []
         for chunk in _split_text(text, self.MAX_LEN):
             params = {

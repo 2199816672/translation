@@ -301,13 +301,23 @@ class SettingsSmokeTests(unittest.TestCase):
 
     def _page(self):
         from pages.settings_page import SettingsPage
+        from config import SUPPORTED_OCR_ENGINES
         with mock.patch("pages.settings_page.save_user_config",
                         return_value=True), \
              mock.patch.object(QMessageBox, "question",
                                return_value=QMessageBox.StandardButton.No), \
              mock.patch.object(QMessageBox, "information",
                                return_value=None):
-            return SettingsPage()
+            page = SettingsPage()
+        # 测试必须可重复：不能依赖用户本机 user_config.json。那台机器若把
+        # 默认引擎设成 Windows OCR，下面两个「EasyOCR 组件缺失」断言就永远
+        # 走不到对应分支，表现为「昨天全绿、今天莫名挂 2 个」。
+        easy_name = SUPPORTED_OCR_ENGINES.get('easy', '')
+        index = page.ocr_engine_combo.findText(easy_name)
+        if index >= 0:
+            page.ocr_engine_combo.setCurrentIndex(index)
+        page._cfg['ocr_engine'] = 'easy'
+        return page
 
     def test_status_combines_engine_and_models(self):
         page = self._page()

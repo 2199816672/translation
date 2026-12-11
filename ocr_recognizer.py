@@ -4,9 +4,11 @@ OCR文字识别模块 - 支持 Windows 系统自带 和 EasyOCR 双引擎
 import copy
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 import warnings
 
 from pathlib import Path
@@ -117,6 +119,258 @@ def _imread_unicode(path):
         return cv2.imdecode(data, cv2.IMREAD_COLOR)
     except (OSError, ValueError):
         return None
+
+
+# ── 小选区 OCR 前处理：小字里的 '.' '/' 会被引擎当噪点吞掉 ──────
+# 本机实测（segoeui 深色底白字，8 组字号）：文字高度 12~14px 时 Windows OCR
+# 会把 "https://www.douyin.com/jingxuan" 认成 "https:/Aw.w.douyin.com/…"、
+# "https://www douyin.com\"ingxuan"，16px 以上才稳定。把小选区放大到短边
+# ~160px 后完整识别率从 2/8 提升到 4/8，且不会把原本正确的结果改坏。
+# 放大只作用于小选区；全屏截图原样送入，避免内存 / 耗时翻倍。
+_OCR_TARGET_HEIGHT = 160.0
+_OCR_MAX_SCALE = 4.0
+_OCR_MAX_SOURCE_PIXELS = 2_000_000
+
+
+def prepare_for_ocr(img):
+    """返回 (供 OCR 的图, 放大倍数)。
+
+    调用方【必须】把引擎返回的坐标除以这个倍数还原到原图，否则截图翻译
+    的译文框 / 词点选框会整体偏移。
+    """
+    if img is None:
+        return img, 1.0
+    try:
+        h, w = img.shape[:2]
+    except (AttributeError, IndexError, ValueError):
+        return img, 1.0
+    if h <= 0 or w <= 0 or w * h > _OCR_MAX_SOURCE_PIXELS:
+        return img, 1.0
+    scale = min(_OCR_MAX_SCALE, max(1.0, _OCR_TARGET_HEIGHT / float(h)))
+    max_out = _OCR_MAX_SOURCE_PIXELS * 2
+    if w * h * scale * scale > max_out:
+        scale = min(scale, (max_out / (w * h)) ** 0.5)
+    if scale < 1.15:
+        return img, 1.0
+    import cv2
+    out = cv2.resize(img, None, fx=scale, fy=scale,
+                     interpolation=cv2.INTER_LANCZOS4)
+    return out, scale
+
+
+def binarize_for_ocr(img):
+    """URL 二次识别用：Otsu 二值化并保证白底黑字，尺寸 / 坐标不变。"""
+    import cv2
+    import numpy as np
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    _, bw = cv2.threshold(gray, 0, 255,
+                          cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if float(np.mean(bw)) < 127:      # 黑底白字 → 反相成白底黑字
+        bw = cv2.bitwise_not(bw)
+    return cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR)
+
+
+_URL_HEAD_RE = re.compile(r"^\s*https?\b", re.I)
+_URL_GOOD_RE = re.compile(r"^\s*https?://[^\s/]+\.[^\s/]+", re.I)
+
+
+def looks_like_broken_url(text):
+    """识别结果以 http(s) 开头，但协议或域名残缺（点被吞了）→ 值得重试。"""
+    t = str(text or "")
+    return bool(_URL_HEAD_RE.match(t)) and not _URL_GOOD_RE.match(t)
+
+
+def is_clean_url(text):
+    """增强结果确实像完整网址且没有 OCR 乱码，才允许替换首次结果。"""
+    t = str(text or "").strip()
+    if not _URL_GOOD_RE.match(t):
+        return False
+    return not any(ord(ch) > 127 and not ("\u3400" <= ch <= "\u9fff")
+                   for ch in t)
+
+
+# ── 多语言 OCR：脚本特征 / CJK 词间空格 / 系统语言包 ──────────────
+# Windows OCR 用中文引擎认日文时，平假名会被整批丢掉（实测
+# "今日も一緒に頑張ろうね！" → "今 日 一 緒 頑 張 ！"）；改用系统自带的
+# ja 引擎就能完整认出。EasyOCR 只装了中/英模型时也会把假名认成 "#35妆"。
+# 因此「自动」模式在结果可疑时，用系统其它语言引擎重识别并择优。
+_CJK_CLASS = (r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af"
+              r"\u3000-\u303f\uff00-\uffef]")
+# lookbehind / lookahead 都是单字符类（定长），一次 sub 即可去掉整串
+_CJK_SPACE_RE = re.compile(
+    r"(?<=" + _CJK_CLASS + r")[ \t]+(?=" + _CJK_CLASS + r")")
+_CJK_PUNCT_SPACE_RE = re.compile(
+    r"(?<=" + _CJK_CLASS + r")[ \t]+(?=[,.!?;:，。！？；：、])")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_HAN_RE = re.compile(r"[\u3400-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+# CJK 文本里冒出 # 35 妆 这类字符，基本就是「语言不对」的错认
+_SUSPECT_RE = re.compile(r"[#$%&*+=~<>|`^@0-9]")
+# 自动语言「粘性」复核用：只挑真正像 OCR 乱码的符号，别把网址里的
+# ? = & % + 也当成换语言信号，否则每张带 URL 的截图都要重跑一堆引擎。
+_AUTO_SUSPECT_RE = re.compile(r"[$*~<>|`^]|#\s*\d*\s*[\u3400-\u9fff]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+# 粘性最多持续这么久：即使脚本特征没变化，也要定期重新择优，避免
+# 「先截日文、再截中文」后一直到重启都在用日文引擎。
+_AUTO_STICKY_TTL_SEC = 20.0
+
+
+def tighten_cjk_spaces(text):
+    """清掉 winrt 逐词拼接产生的 CJK 字间空格，保留英文词间空格。
+
+    '今 日 も 一 緒 に 頑 張 ろ う ね !' → '今日も一緒に頑張ろうね!'，
+    否则识别文本一堆空格、翻译会把每个字当成独立词。'Hello World' 不变。
+    """
+    out = str(text or "")
+    for _ in range(4):
+        prev = out
+        out = _CJK_SPACE_RE.sub("", out)
+        out = _CJK_PUNCT_SPACE_RE.sub("", out)
+        if out == prev:
+            break
+    return out
+
+
+def script_score(text):
+    """给识别结果打「语言匹配度」分：假名/谚文是语种对了的最强证据，
+    CJK 里夹杂的可疑符号 / 数字是错认信号，重罚。"""
+    t = str(text or "")
+    return (len(_KANA_RE.findall(t)) * 4.0
+            + len(_HANGUL_RE.findall(t)) * 4.0
+            + len(_HAN_RE.findall(t))
+            + len(_LATIN_RE.findall(t)) * 0.5
+            - len(_SUSPECT_RE.findall(t)) * 6.0
+            - t.count(" ") * 0.5)
+
+
+def needs_language_retry(text):
+    """只有结果里有汉字 / 假名 / 谚文，或「非 ASCII 文本里混进可疑符号」
+    时才值得换语言重试。纯英文数字（'Hello World 123'）里的数字是正常
+    内容，不能因为 _SUSPECT_RE 含 0-9 就白白多跑几遍 OCR。"""
+    t = str(text or "")
+    if (_HAN_RE.search(t) or _KANA_RE.search(t)
+            or _HANGUL_RE.search(t)):
+        return True
+    return bool(_SUSPECT_RE.search(t)
+                and re.search(r"[^\x00-\x7f]", t))
+
+
+def auto_result_needs_recheck(text, code, primary_code="", elapsed=0.0,
+                              ttl=_AUTO_STICKY_TTL_SEC):
+    """粘性语言结果是否明显不对 / 已过期，需要重新跑一次语言择优。
+
+    以前「自动识别」探测一次就把引擎永久固定：先截日文再截中文，中文会
+    一直被日文引擎识别，用户看到错字却没有任何提示。这里只做廉价的文本
+    判定 + 定时过期，实时翻译绝大多数帧仍然复用粘性引擎，不增加耗时。
+
+    ``ttl`` 由调用方按粘性状态给：粘在某个候选语言上可以久一点，粘在主
+    引擎上时短一点，否则「先中文、20 秒内再来日文」会漏检。
+    """
+    t = str(text or "")
+    if elapsed > ttl or not t.strip():
+        return True
+    if _AUTO_SUSPECT_RE.search(t):
+        return True
+    # 日文几乎必有假名；韩文必有谚文；繁中必有汉字。缺了就说明换语种了。
+    if code == 'ja':
+        return not bool(_KANA_RE.search(t))
+    if code == 'ko':
+        return not bool(_HANGUL_RE.search(t))
+    if code == 'zh-hant':
+        return not bool(_HAN_RE.search(t))
+    if code:
+        return not bool(_LATIN_RE.search(t) or _CYRILLIC_RE.search(t))
+    # 粘在主引擎时：结果里冒出假名 / 谚文，说明这张图其实是日 / 韩文
+    if primary_code in ('zh-cn', 'en'):
+        return bool(_KANA_RE.search(t) or _HANGUL_RE.search(t))
+    return False
+
+
+_WIN_OCR_LANGS_CACHE = None
+
+
+def available_windows_ocr_languages():
+    """系统已安装的 Windows OCR 语言包 BCP-47 tag（小写集合）。"""
+    global _WIN_OCR_LANGS_CACHE
+    if _WIN_OCR_LANGS_CACHE is None:
+        tags = set()
+        try:
+            import winrt.windows.media.ocr as wocr
+            for lang in wocr.OcrEngine.available_recognizer_languages:
+                tags.add(str(lang.language_tag).lower())
+        except Exception:
+            pass
+        _WIN_OCR_LANGS_CACHE = tags
+    return set(_WIN_OCR_LANGS_CACHE)
+
+
+def windows_has_language(code):
+    """code 形如 'ja' / 'zh-hant'；按 tag 前缀判断语言包是否已装。"""
+    tags = available_windows_ocr_languages()
+    return any(t == code or t.startswith(code + "-") for t in tags)
+
+
+# 自动择优的候选语言序：先覆盖最容易和中文混淆的日/韩/繁中
+_ALT_LANGUAGE_CODES = ("ja", "ko", "zh-hant", "fr", "de", "es", "ru")
+_AUTO_PICK_MARGIN = 8.0
+
+
+def alternative_language_codes(primary_code="", limit=3):
+    """系统已装、且不同于主引擎的候选语言 code（最多 limit 个，控制耗时）。"""
+    out = []
+    for code in _ALT_LANGUAGE_CODES:
+        if code == primary_code:
+            continue
+        if windows_has_language(code):
+            out.append(code)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _tightened_line(line):
+    out = dict(line)
+    out["text"] = tighten_cjk_spaces(out.get("text") or "")
+    return out
+
+
+def auto_pick_lines(primary_lines, alternatives):
+    """按脚本评分在多个语言引擎的结果里择优，返回 (lines, 胜出的 code)。
+
+    alternatives: [(code, callable)]，callable() -> lines（与 primary 同结构）。
+    只有「明显更优」才替换，中文截图不会因为 ja 引擎多认一个字就被抢走。
+    """
+    def _join(lines):
+        return " ".join(str(ln.get("text") or "") for ln in lines)
+
+    best = primary_lines
+    best_code = None
+    primary_text = _join(primary_lines)
+    best_score = script_score(primary_text)
+    if not needs_language_retry(primary_text):
+        return best, best_code
+    for code, recognize in alternatives:
+        try:
+            cand = recognize()
+        except Exception:
+            continue
+        if not cand:
+            continue
+        cand = [_tightened_line(ln) for ln in cand]
+        score = script_score(_join(cand))
+        if score > best_score + _AUTO_PICK_MARGIN:
+            best, best_score, best_code = cand, score, code
+    return best, best_code
+
+
+def _block_to_pts(block):
+    """行块矩形转成 EasyOCR 的四点格式（坐标都已是原图像素）。"""
+    x = float(block.get("x", 0) or 0)
+    y = float(block.get("y", 0) or 0)
+    w = float(block.get("w", 1) or 1)
+    h = float(block.get("h", 1) or 1)
+    return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
 
 
 def _image_digest(image_path):
@@ -236,15 +490,21 @@ class WindowsOCRRecognizer:
         'pt': 'pt', 'it': 'it', 'ar': 'ar', 'th': 'th', 'vi': 'vi',
     }
 
-    def __init__(self, languages=None):
+    def __init__(self, languages=None, auto_language=False):
         if languages is None:
             languages = ['ch_sim', 'en']
         self.languages = languages
+        # 「自动识别」：主引擎结果可疑时，用系统其它语言包重识别择优
+        self.auto_language = bool(auto_language)
+        self._auto_code = None       # 上次胜出的候选语言（粘性，避免每帧重试）
+        self._auto_settled = False   # 本次会话已探测过（可被复核推翻）
+        self._auto_settled_at = 0.0  # 粘性到期时间，防止换语种后一直用错引擎
         # winrt 的 OcrEngine 绑定创建它的线程的 COM 单元，跨线程调用会触发封送错误。
         # 因此不在构造时创建，改为按调用线程惰性创建并缓存（见 _ensure_engine）。
         self._lang_code = ''
         self._lang_codes = []
         self._engines = _ThreadLocalEngineCache()
+        self._alt_engines = threading.local()
         self._compute_codes()
 
     def _compute_codes(self):
@@ -287,13 +547,93 @@ class WindowsOCRRecognizer:
         self._lang_code = chosen
         return engine
 
+    def _alt_engine(self, code):
+        """自动择优用的备用语言引擎，按线程缓存；系统没装该语言返回 None。
+
+        winrt 引擎同样绑定创建它的线程，所以这里也用 threading.local，
+        实时翻译的一次性线程不会累积句柄。没装的语言存 None，避免反复创建。
+        """
+        import winrt.windows.media.ocr as wocr
+        import winrt.windows.globalization as wgl
+        bucket = getattr(self._alt_engines, "engines", None)
+        if bucket is None:
+            bucket = {}
+            self._alt_engines.engines = bucket
+        if code in bucket:
+            return bucket[code]
+        try:
+            eng = wocr.OcrEngine.try_create_from_language(wgl.Language(code))
+        except Exception:
+            eng = None
+        bucket[code] = eng
+        return eng
+
     # 三个对外接口（纯文本 / 行块 / 词块）共用一次 winrt 识别结果。
     # 归一化成纯 Python 结构后既能缓存，也避免 winrt COM 对象跨线程封送。
     _WORD_KEYS = ("text", "x", "y", "w", "h")
 
+    def _auto_language_lines(self, lines, img, primary_engine, recognize):
+        """自动语言：粘性只用于提速，结果不对 / 过期就重新择优。
+
+        ``recognize(src, engine) -> lines`` 由调用方注入，便于离屏行为测试
+        不需要 winrt 也能验证「先日文后中文」会正确切回主引擎。
+        """
+        if not getattr(self, 'auto_language', False):
+            return lines, primary_engine
+        sticky = getattr(self, '_auto_code', None)
+        text = " ".join(str(ln.get('text') or '') for ln in lines or ())
+        primary_code = str(self._lang_codes[0]) if self._lang_codes else ''
+        now = time.monotonic()
+        settled = bool(getattr(self, '_auto_settled', False))
+        elapsed = (now - float(getattr(self, '_auto_settled_at', 0.0))
+                   if settled else 0.0)
+        # 粘在主引擎（没选出别的语言）时短 TTL：连续实时帧仍复用，但
+        # 隔几秒换一张别的语言截图能立刻重新择优，不用等 20 秒。
+        ttl = _AUTO_STICKY_TTL_SEC if sticky else 2.0
+        if settled and not auto_result_needs_recheck(
+                text, sticky, primary_code, elapsed, ttl):
+            alt = self._alt_engine(sticky) if sticky else None
+            return lines, (alt or primary_engine)
+
+        alternatives = []
+        for code in alternative_language_codes(primary_code):
+            alt_engine = self._alt_engine(code)
+            if alt_engine is None:
+                continue
+            alternatives.append(
+                (code, lambda e=alt_engine: recognize(img, e)))
+        # 粘在别的引擎上时补跑一次主引擎，让「中文截图」有机会被选回来；
+        # 本来就用主引擎时直接复用本次结果，不做无谓的第二次识别。
+        primary_lines = (lines if sticky is None else
+                         [_tightened_line(ln)
+                          for ln in recognize(img, primary_engine)])
+        lines, chosen = auto_pick_lines(primary_lines, alternatives)
+        self._auto_code = chosen
+        self._auto_settled = True
+        self._auto_settled_at = now
+        chosen_engine = primary_engine
+        if chosen:
+            alt = self._alt_engine(chosen)
+            if alt is not None:
+                chosen_engine = alt
+        return lines, chosen_engine
+
     def _scan_lines(self, image_path):
-        """真正跑一次 winrt OCR，返回 [{text, words:[{...,x2,y2}]}]。"""
+        """真正跑一次 winrt OCR，返回 [{text, words:[{...,x2,y2}]}]。
+
+        小选区先放大（小字里的 '.' '/' 才不会被引擎当噪点吞掉），返回的
+        词坐标统一除以放大倍数还原，保证译文框 / 按词点选框仍贴在原始
+        截图的位置上。
+        """
         engine = self._ensure_engine()
+        # 自动择优一旦判定过某语言更合适，后续直接用它的引擎作主引擎，
+        # 避免实时翻译每一帧都把所有候选语言重跑一遍。
+        primary_engine = engine
+        sticky = getattr(self, "_auto_code", None)
+        if sticky:
+            alt = self._alt_engine(sticky)
+            if alt is not None:
+                primary_engine = alt
         try:
             import winrt.windows.graphics.imaging as wimg
             import winrt.windows.storage.streams as wss
@@ -302,32 +642,62 @@ class WindowsOCRRecognizer:
             img = _imread_unicode(image_path)
             if img is None:
                 raise RuntimeError(f"无法读取图片: {image_path}")
-            ret, buf = cv2.imencode(".png", img)
-            stream = wss.InMemoryRandomAccessStream()
-            stream.write_async(buf.tobytes()).get()
-            stream.seek(0)
-            decoder = wimg.BitmapDecoder.create_async(stream).get()
-            bitmap = decoder.get_software_bitmap_async().get()
-            result = engine.recognize_async(bitmap).get()
-            lines = []
-            for line in result.lines:
-                text = (line.text or "").strip()
-                if not text:
-                    continue
-                words = []
-                for word in (line.words or []):
-                    word_text = (word.text or "").strip()
-                    if not word_text:
+            img, scale = prepare_for_ocr(img)
+
+            def _recognize(src, eng):
+                ret, buf = cv2.imencode(".png", src)
+                stream = wss.InMemoryRandomAccessStream()
+                stream.write_async(buf.tobytes()).get()
+                stream.seek(0)
+                decoder = wimg.BitmapDecoder.create_async(stream).get()
+                bitmap = decoder.get_software_bitmap_async().get()
+                result = eng.recognize_async(bitmap).get()
+                lines = []
+                for line in result.lines:
+                    text = (line.text or "").strip()
+                    if not text:
                         continue
-                    r = word.bounding_rect
-                    x, y = float(r.x), float(r.y)
-                    width, height = float(r.width), float(r.height)
-                    words.append({
-                        "text": word_text, "x": x, "y": y,
-                        "w": max(1.0, width), "h": max(1.0, height),
-                        "x2": x + width, "y2": y + height,
-                    })
-                lines.append({"text": text, "words": words})
+                    words = []
+                    for word in (line.words or []):
+                        word_text = (word.text or "").strip()
+                        if not word_text:
+                            continue
+                        r = word.bounding_rect
+                        # winrt 返回的是放大图坐标，必须还原到原图
+                        x = float(r.x) / scale
+                        y = float(r.y) / scale
+                        width = float(r.width) / scale
+                        height = float(r.height) / scale
+                        words.append({
+                            "text": word_text, "x": x, "y": y,
+                            "w": max(1.0, width), "h": max(1.0, height),
+                            "x2": x + width, "y2": y + height,
+                        })
+                    lines.append({"text": text, "words": words})
+                return lines
+
+            # winrt 会把 CJK 逐词用空格拼起来（'今 日 も …'），先清掉，
+            # 否则识别文本和翻译都会把每个字当成独立词。
+            lines = [_tightened_line(ln)
+                     for ln in _recognize(img, primary_engine)]
+
+            # 「自动识别」：主引擎结果可疑时用系统其它语言包重识别择优。
+            # 粘性只用来省掉实时翻译里绝大多数帧的重复识别，一旦结果
+            # 脚本特征不对 / 过期，就重新择优并换掉主引擎。
+            lines, primary_engine = self._auto_language_lines(
+                lines, img, engine, _recognize)
+
+            # 网址的小数点 / 斜杠最容易被吞。只在「明显是残缺 URL」时做一次
+            # Otsu 增强重识别，且只有增强结果确实更像完整网址才采纳；增强
+            # 失败也保留首次结果，绝不让整个 OCR 因为重试而失败。
+            if looks_like_broken_url(" ".join(ln["text"] for ln in lines)):
+                try:
+                    enhanced = _recognize(binarize_for_ocr(img),
+                                          primary_engine)
+                    if is_clean_url(" ".join(ln["text"] for ln in enhanced)):
+                        lines = [_tightened_line(ln) for ln in enhanced]
+                except Exception:
+                    pass
             return lines
         except Exception as e:
             raise RuntimeError(f"Windows OCR识别失败: {e}\n提示: 请在系统设置中安装对应语言包")
@@ -418,10 +788,16 @@ def _check_easy_model_exists(languages):
 
 
 class EasyOCRRecognizer:
-    def __init__(self, languages=None):
+    def __init__(self, languages=None, auto_language=False):
         if languages is None:
             languages = ['ch_sim', 'en']
         self.languages = languages
+        self.auto_language = bool(auto_language)
+        self._reader_langs = []
+        # 自动语言回退的粘性：胜出后只试那一个语言；连续几次没胜出就
+        # 停止探测，避免中文截图每次都白跑几遍 Windows OCR。
+        self._auto_fallback_code = None
+        self._auto_fallback_misses = 0
         self.reader = None
         self._reader_lock = threading.Lock()
         self.model_exists = _check_easy_model_exists(languages)
@@ -452,6 +828,7 @@ class EasyOCRRecognizer:
             usable = ocr_models.available_languages(
                 model_dir, self.languages)
             reader_langs = usable or self.languages
+            self._reader_langs = list(reader_langs)
             download_enabled = not bool(usable)
             if usable:
                 print("EasyOCR: 使用本地模型离线识别，启用语言 "
@@ -482,10 +859,17 @@ class EasyOCRRecognizer:
             img = _imread_unicode(image_path)
             if img is None:
                 raise RuntimeError(f"无法读取图片: {image_path}")
+            # 与 Windows OCR 一致：小选区放大让 '.' '/' 不被吞，pts 按倍数
+            # 还原到原图，recognize_blocks 的贴回坐标才不会整体偏移。
+            img, scale = prepare_for_ocr(img)
             results = reader.readtext(img) or []
-            return [{"text": r[1],
-                     "pts": [[float(p[0]), float(p[1])] for p in r[0]]}
-                    for r in results]
+            out = [{"text": r[1],
+                    "pts": [[float(p[0]) / scale, float(p[1]) / scale]
+                            for p in r[0]]}
+                   for r in results]
+            if getattr(self, "auto_language", False):
+                out = self._auto_language_fallback(image_path, out)
+            return out
         except Exception as e:
             msg = str(e)
             if "CUDA" in msg or "gpu" in msg.lower():
@@ -497,6 +881,57 @@ class EasyOCRRecognizer:
                     "查看缺哪些文件，或点「手动下载说明」重新下载后放进模型"
                     "文件夹（不要删除已经下好的模型）")
             raise RuntimeError(f"EasyOCR识别失败: {msg}")
+
+    def _auto_language_fallback(self, image_path, results):
+        """只装了中/英模型时，EasyOCR 会把日文假名认成 '#35妆'。
+
+        结果里出现假名 / 谚文 / 可疑符号、且本地缺对应语言模型时，借用系统
+        自带的 Windows OCR 语言包重识别（0 MB、无需下载），明显更好才采用。
+        中文截图（无假名、无可疑符号）完全不走这条路径。
+        """
+        text = " ".join(str(r.get("text") or "") for r in results)
+        if not (_KANA_RE.search(text) or _HANGUL_RE.search(text)
+                or _SUSPECT_RE.search(text)):
+            return results
+        # 以前连续 3 次没借到系统语言包就永久停用这条兜底：之后再来一张
+        # 日文截图也不会重试。改成按时间窗口复位，并且别把粘性语言锁死。
+        now = time.monotonic()
+        if now - float(getattr(self, '_auto_fallback_at', 0.0)) > _AUTO_STICKY_TTL_SEC:
+            self._auto_fallback_misses = 0
+        self._auto_fallback_at = now
+        if getattr(self, "_auto_fallback_misses", 0) >= 3:
+            return results
+        reader_langs = set(getattr(self, "_reader_langs", None) or [])
+        pairs = (("ja", "ja", ["ja", "en"]),
+                 ("ko", "ko", ["ko", "en"]),
+                 ("zh-hant", "ch_tra", ["ch_tra", "en"]))
+        sticky = getattr(self, "_auto_fallback_code", None)
+        if sticky:
+            pairs = tuple(p for p in pairs if p[0] == sticky)
+        best, best_score = results, script_score(text)
+        won = None
+        for code, model_lang, langs in pairs:
+            if model_lang in reader_langs or not windows_has_language(code):
+                continue
+            try:
+                blocks = WindowsOCRRecognizer(
+                    languages=langs).recognize_blocks(image_path)
+            except Exception:
+                continue
+            cand = [{"text": tighten_cjk_spaces(b.get("text") or ""),
+                     "pts": _block_to_pts(b)} for b in blocks]
+            score = script_score(" ".join(c["text"] for c in cand))
+            if score > best_score + _AUTO_PICK_MARGIN:
+                best, best_score, won = cand, score, code
+        if won:
+            self._auto_fallback_code = won
+            self._auto_fallback_misses = 0
+        else:
+            self._auto_fallback_misses = (
+                getattr(self, '_auto_fallback_misses', 0) + 1)
+            # 粘性语言这次没帮上忙，下一张图重新全量探测
+            self._auto_fallback_code = None
+        return best
 
     def _results(self, image_path):
         return _cached_scan(self, image_path,
@@ -555,11 +990,43 @@ class EasyOCRRecognizer:
 _ocr_instance = None
 _current_engine = None
 _current_languages = None
+_current_auto = None
 
 
-def get_ocr_instance(languages=None, engine=None):
-    """获取OCR实例（单例模式，支持引擎 / 语言切换）"""
-    global _ocr_instance, _current_engine, _current_languages
+def resolve_ocr_engine(engine, languages):
+    """EasyOCR 缺所选语言模型时，自动改用系统自带的 Windows OCR。
+
+    例：选「日语」但本地只有 ch_sim/en 模型，拿中文模型硬认会把假名变成
+    '#35妆'；系统装了 ja 语言包就直接用它（0 MB、免下载）。没有对应语言包
+    时保留原引擎，至少还能出结果，并在设置页给出下载模型的入口。
+    """
+    if engine != 'easy':
+        return engine
+    # 除中 / 英外的任何语言都需要对应官方模型；别把新增预设漏在硬编码
+    # 名单外（否则「下载了葡语模型却仍拿中文模型硬认」）。
+    needed = [l for l in (languages or [])
+              if l not in ('ch_sim', 'en')]
+    if not needed:
+        return engine
+    try:
+        import ocr_models
+        model_dir = ocr_models.resolve_model_dir(languages)
+        usable = set(ocr_models.available_languages(model_dir, languages))
+    except Exception:
+        return engine
+    if all(lang in usable for lang in needed):
+        return engine
+    to_tag = {'ja': 'ja', 'ko': 'ko', 'ch_tra': 'zh-hant', 'fr': 'fr',
+              'de': 'de', 'es': 'es', 'ru': 'ru', 'ar': 'ar',
+              'th': 'th', 'vi': 'vi', 'pt': 'pt', 'it': 'it'}
+    if any(windows_has_language(to_tag.get(lang, '')) for lang in needed):
+        return 'windows'
+    return engine
+
+
+def get_ocr_instance(languages=None, engine=None, auto_language=False):
+    """获取OCR实例（单例模式，支持引擎 / 语言 / 自动识别切换）"""
+    global _ocr_instance, _current_engine, _current_languages, _current_auto
     if languages is None:
         languages = ['ch_sim', 'en']
     languages = list(languages) or ['ch_sim', 'en']
@@ -584,23 +1051,29 @@ def get_ocr_instance(languages=None, engine=None):
     # 语言也必须参与缓存判定：主窗口传用户选的 OCR_LANGUAGES，文档图片解析
     # 用默认语言，只看 engine 会让两个调用方共用一个语言不符的实例。
     if (_ocr_instance is not None and _current_engine == engine
-            and _current_languages == languages):
+            and _current_languages == languages
+            and _current_auto == bool(auto_language)):
         return _ocr_instance
-    if engine == 'easy':
-        _ocr_instance = EasyOCRRecognizer(languages)
+    cls = EasyOCRRecognizer if engine == 'easy' else WindowsOCRRecognizer
+    # 只有真的开启自动识别才传新关键字：老调用方 / 测试桩用位置参数替换
+    # 构造器时不接受关键字，别因为一个默认 False 的参数把它们弄崩。
+    if auto_language:
+        _ocr_instance = cls(languages, auto_language=True)
     else:
-        _ocr_instance = WindowsOCRRecognizer(languages)
+        _ocr_instance = cls(languages)
     _current_engine = engine
     _current_languages = languages
+    _current_auto = bool(auto_language)
     return _ocr_instance
 
 
 def reset_ocr_instance():
     """重置OCR实例（切换引擎 / 语言 / 模型目录时调用）"""
-    global _ocr_instance, _current_engine, _current_languages
+    global _ocr_instance, _current_engine, _current_languages, _current_auto
     _ocr_instance = None
     _current_engine = None
     _current_languages = None
+    _current_auto = None
     # 清掉旧的扫描缓存：换模型目录后即使 key 已含目录，清一次也能避免
     # 历史版本的旧 key 残留命中，确保「切换即生效」。
     try:

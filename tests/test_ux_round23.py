@@ -164,8 +164,11 @@ class MainWindowContractTests(unittest.TestCase):
                       'old_model_dir != new_model_dir',
                       'self._init_ocr_async()'):
             self.assertIn(token, body, token)
-        self.assertIn('if old_engine != new_engine or '
-                      'old_model_dir != new_model_dir:', body)
+        # 第 28 轮起「识别语言」也是重建触发条件，if 拆成了多行；
+        # 仍必须比较模型目录并真的调用重建。
+        self.assertIn('old_language != new_language', body)
+        self.assertIn('if (old_engine != new_engine or '
+                      'old_model_dir != new_model_dir', body)
 
 
 try:

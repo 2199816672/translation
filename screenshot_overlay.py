@@ -1641,11 +1641,17 @@ class ScreenshotOverlay(QWidget):
             self._extract_trans_popup.hide()
 
     def _on_extract_select_all(self):
-        """一键拿全部：也是从「手动编辑」回到按词汇总的入口。"""
+        """一键拿全部：全选 = 完整 OCR 原文，符号一个不少。
+
+        按词汇总只是对原文的近似重建，OCR 把 '.' '/' 认漏时还会再丢一层；
+        全选的语义本来就是「原文」，直接用 _ocr_text。同时也是从「手动
+        编辑」回到按词汇总的入口。
+        """
         self._word_user_edited = False
         if self._word_blocks:
             self._word_selected = set(range(len(self._word_blocks)))
-            self._set_extract_text(self._selected_words_text())
+            self._set_extract_text(
+                self._ocr_text or self._selected_words_text())
         else:
             self._set_extract_text(self._ocr_text)
         self._update_extract_hint()

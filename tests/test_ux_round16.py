@@ -36,8 +36,13 @@ class WordSplitTests(unittest.TestCase):
         block = {"text": "Portrait Device Setup", "x": 100, "y": 20,
                  "w": 300, "h": 24}
         words = self.ts.split_line_to_words(block)
-        self.assertEqual([w["text"] for w in words],
+        # 第 27 轮起空格 / 标点附着到相邻词块，保证按 x 汇总能逐字还原
+        # "https://a.com/?x=1" 这类文本里的符号；chip 只画高亮框、不写
+        # 文字，前导空格也不单独成 chip，故按 strip 后的词面比较。
+        self.assertEqual([w["text"].strip() for w in words],
                          ["Portrait", "Device", "Setup"])
+        self.assertEqual(self.ts.words_to_text(words),
+                         "Portrait Device Setup")
         self.assertAlmostEqual(words[0]["x"], 100.0, places=1)
         # 三个词的宽度之和不超过原行宽，且都在行内
         total = sum(w["w"] for w in words)
@@ -57,8 +62,13 @@ class WordSplitTests(unittest.TestCase):
         block = {"text": "OK, 保存 / Cancel!", "x": 0, "y": 0,
                  "w": 200, "h": 20}
         words = self.ts.split_line_to_words(block)
-        self.assertEqual([w["text"] for w in words],
-                         ["OK", "保存", "Cancel"])
+        # 仍不产生独立的标点 / 空格 chip；但 , / ! 等符号必须原样保留
+        # —— 第 27 轮修的正是「提取文字把符号丢了」这个 bug。
+        self.assertEqual(len(words), 3)
+        self.assertEqual([w["text"].strip() for w in words],
+                         ["OK,", "保存", "/ Cancel!"])
+        self.assertEqual(self.ts.words_to_text(words),
+                         "OK, 保存 / Cancel!")
 
     def test_normalized_coordinates_also_work(self):
         """词坐标会先被 normalize_groups 转成 0~1，分摊必须仍然成立。"""
