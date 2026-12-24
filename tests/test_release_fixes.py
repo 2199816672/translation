@@ -390,7 +390,8 @@ class UXImprovementTests(unittest.TestCase):
         with mock.patch.object(sys, 'frozen', True, create=True):
             text = convert_libs.missing_component('Pillow')
         self.assertNotIn('pip install', text)
-        self.assertIn('设置', text)
+        self.assertIn('自动在线安装', text)
+        self.assertIn('重试安装组件', text)
         with mock.patch.object(sys, 'frozen', False, create=True):
             text = convert_libs.missing_component('Pillow')
         self.assertIn('pip install Pillow', text)

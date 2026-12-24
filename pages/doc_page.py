@@ -20,6 +20,7 @@ from doc_parser import (
 )
 from format_convert import CONVERSION_MAP, EXPORT_TARGETS, export_text
 from subtitle import parse_subtitle
+import auto_deps
 
 # 转换目标格式的显示名
 FMT_LABELS = {
@@ -71,6 +72,7 @@ class DocPage(QWidget):
     _sig_convert_error = Signal(str)
     _sig_export_done = Signal(str)
     _sig_export_error = Signal(str)
+    _sig_install_done = Signal(bool, str, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -87,6 +89,10 @@ class DocPage(QWidget):
         self._last_out_dir = None
         self._last_outputs = []
         self._exporting = False
+        self._installing_deps = False
+        self._auto_deps = auto_deps.AutoInstaller()
+        self._pending_action = None     # ('convert', fmt) / ('export', fmt, filename)
+        self._auto_failed_pkgs = set()
         self.setAcceptDrops(True)
         self._sig_parse_done.connect(self._on_parse_done)
         self._sig_parse_error.connect(self._on_parse_error)
@@ -94,6 +100,7 @@ class DocPage(QWidget):
         self._sig_convert_error.connect(self._on_convert_error)
         self._sig_export_done.connect(self._on_export_done)
         self._sig_export_error.connect(self._on_export_error)
+        self._sig_install_done.connect(self._on_install_done)
         self._build_ui()
 
     # ── UI ──────────────────────────────────────────────────
@@ -288,6 +295,16 @@ class DocPage(QWidget):
 
         layout.addStretch(1)
 
+        # 自动安装是保底主路径；此按钮只在自动安装失败时作为手动重试入口，
+        # 平时不打扰用户（安装版用户机器没有 pip，必须留一条程序内可走通的路）。
+        self.install_deps_btn = self._btn("重试安装组件", kind="ghost")
+        self.install_deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_deps_btn.setToolTip(
+            "自动安装组件未成功时，点此手动重试；组件装到程序数据目录，升级不丢")
+        self.install_deps_btn.clicked.connect(self._on_install_doc_deps)
+        self.install_deps_btn.setVisible(False)
+        layout.addWidget(self.install_deps_btn)
+
         self.help_btn = self._btn("支持格式", kind="ghost")
         self.help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.help_btn.clicked.connect(self._show_format_help)
@@ -450,6 +467,18 @@ class DocPage(QWidget):
                 "点「转换」直接转原文件；点「翻译并转换」先翻译再导出译文")
         else:
             self.fmt_hint.setText("该文件格式暂不支持转换，仍可翻译或提取文本")
+        self._refresh_doc_deps_button()
+
+    def _refresh_doc_deps_button(self):
+        """只有自动安装失败后才亮出手动重试入口，平时由自动安装静默兜底。"""
+        if self._installing_deps:
+            return
+        self.install_deps_btn.setText("重试安装组件")
+        self.install_deps_btn.setVisible(bool(self._auto_failed_pkgs))
+        if self._auto_failed_pkgs:
+            names = "、".join(p.split('>')[0] for p in sorted(self._auto_failed_pkgs))
+            self.install_deps_btn.setToolTip(
+                "自动安装失败：" + names + "。点此手动重试，装完会自动继续刚才的操作")
 
     def _on_parse_done(self, text):
         self._parsed_text = text
@@ -470,15 +499,32 @@ class DocPage(QWidget):
     def _on_convert(self):
         if not self._current_file or self.convert_combo.currentData() is None:
             return
-        fmt = self.convert_combo.currentData()
-        out_dir = os.path.dirname(self._current_file)
+        self._run_convert(self.convert_combo.currentData())
+
+    def _run_convert(self, fmt):
+        src = self._current_file
+        if not src or not fmt:
+            return
+        # 保底第一层：转换前按需预检，缺件直接自动安装，装完自动继续，
+        # 不先把「缺少 xxx」错误甩给用户。
+        missing = auto_deps.packages_for_conversion(src, fmt)
+        if missing:
+            self._start_auto_install(missing, ('convert', fmt))
+            return
+        self._do_convert(fmt)
+
+    def _do_convert(self, fmt):
+        src = self._current_file
+        if not src or not fmt:
+            return
+        out_dir = os.path.dirname(src)
         self._set_busy(True)
-        self.set_status(f"正在转换，请稍候...", "#eab308")
+        self.set_status("正在转换，请稍候...", "#eab308")
 
         def run():
             try:
                 from format_convert import convert_file
-                outs = convert_file(self._current_file, fmt, out_dir)
+                outs = convert_file(src, fmt, out_dir)
                 self._sig_convert_done.emit(outs)
             except Exception as e:
                 self._sig_convert_error.emit(str(e))
@@ -499,7 +545,103 @@ class DocPage(QWidget):
 
     def _on_convert_error(self, msg):
         self._set_busy(False)
+        # 保底第二层：预检没抓到（例如包存在但坏掉、动态导入路径不同）时，
+        # 从异常里精确识别可 pip 安装的组件，自动补齐后重试一次。
+        if self._handle_missing_error(msg, ('convert', self.convert_combo.currentData())):
+            return
         self.set_status(f"转换失败: {msg[:120]}", "#e5635f")
+
+    def _handle_missing_error(self, msg, action):
+        """命中可自动安装的缺失组件时触发自动安装并记住待重试操作。"""
+        packages = auto_deps.packages_from_error(msg)
+        if not packages:
+            return False
+        self._pending_action = action
+        accepted = self._start_auto_install(
+            packages, action, keep_pending=True)
+        if not accepted:
+            self.set_status("组件自动安装仍未成功，请点「重试安装组件」", "#e5635f")
+        return True
+
+    def _start_auto_install(self, packages, action, keep_pending=False):
+        """启动后台自动安装；装完后由 _on_install_done 自动重试原操作。
+
+        安装期间统一用 _set_busy(True) 冻结操作，不占用 _exporting：
+        否则装完后 _do_export 会被自己残留的导出占用标记拦下。
+        """
+        if not keep_pending:
+            self._pending_action = action
+        self._installing_deps = True
+        self.install_deps_btn.setEnabled(False)
+        self.install_deps_btn.setText("自动安装中…")
+        self.install_deps_btn.setVisible(True)
+        self._set_busy(True)
+        label = "、".join(p.split('>')[0] for p in packages)
+        self.set_status(
+            f"正在自动安装转换组件（{label}），装好后自动继续…", "#eab308")
+        accepted = self._auto_deps.auto_install(
+            packages, self._on_auto_install_result)
+        if not accepted:
+            self._installing_deps = False
+            self._auto_failed_pkgs.update(packages)
+            self._refresh_doc_deps_button()
+            self._set_busy(False)
+        return accepted
+
+    def _on_auto_install_result(self, ok, msg, packages):
+        """后台安装线程只负责把结果投递到 Qt 主线程。"""
+        self._sig_install_done.emit(ok, msg, packages)
+
+    def _on_install_done(self, ok, msg, packages):
+        self._installing_deps = False
+        self.install_deps_btn.setEnabled(True)
+        if ok:
+            self._auto_failed_pkgs.difference_update(packages or [])
+            self._refresh_doc_deps_button()
+            self.set_status("转换组件已自动补齐，正在继续…", "#4ade80")
+            action, self._pending_action = self._pending_action, None
+            if action and action[0] == 'convert' and action[1] is not None:
+                self._do_convert(action[1])
+            elif action and action[0] == 'export' and action[1] is not None:
+                self._do_export(action[1], action[2] if len(action) > 2 else None)
+            return
+        # 自动安装失败一次就停手，不反复联网；只留手动重试按钮
+        self._auto_failed_pkgs.update(packages or [])
+        self.install_deps_btn.setText("重试安装组件")
+        self.install_deps_btn.setToolTip(str(msg)[:4000])
+        self._refresh_doc_deps_button()
+        first = str(msg).splitlines()[0][:100] if msg else "未知错误"
+        self.set_status(f"组件自动安装失败: {first}", "#e5635f")
+
+    def _on_install_doc_deps(self):
+        """手动重试入口：仅在自动安装失败后可见，装完同样自动继续。"""
+        if self._installing_deps:
+            return
+        packages = sorted(self._auto_failed_pkgs)
+        if not packages:
+            packages = auto_deps.missing_packages(auto_deps.DOC_BUNDLE)
+        if not packages:
+            self._auto_failed_pkgs.clear()
+            self._refresh_doc_deps_button()
+            self.set_status("转换组件已就绪，请重新点「转换」", "#4ade80")
+            return
+        action = self._pending_action
+        self._installing_deps = True
+        self._auto_failed_pkgs.difference_update(packages)
+        self.install_deps_btn.setEnabled(False)
+        self.install_deps_btn.setText("安装中…")
+        self.set_status(
+            f"正在重试安装组件（{'、'.join(p.split('>')[0] for p in packages)}）…",
+            "#eab308")
+        accepted = self._auto_deps.manual_install(
+            packages, self._on_auto_install_result)
+        if not accepted:
+            self._installing_deps = False
+            self._auto_failed_pkgs.update(packages)
+            self._refresh_doc_deps_button()
+            self.set_status("已有安装任务在进行，请稍候", "#eab308")
+        else:
+            self._pending_action = action
 
     # ── 翻译 ────────────────────────────────────────────────
 
@@ -610,6 +752,10 @@ class DocPage(QWidget):
         if self._exporting:
             self.set_status("已有导出任务在进行，请稍候", "#eab308")
             return
+        missing = auto_deps.packages_for_export(fmt)
+        if missing:
+            self._start_auto_install(missing, ('export', fmt, filename))
+            return
         self._exporting = True
         self.export_btn.setEnabled(False)
         out_dir = (os.path.dirname(self._current_file)
@@ -642,6 +788,9 @@ class DocPage(QWidget):
     def _on_export_error(self, msg):
         self._exporting = False
         self.export_btn.setEnabled(True)
+        if self._handle_missing_error(
+                msg, ('export', self._current_export_fmt(), None)):
+            return
         self.set_status(f"导出失败: {msg[:120]}", "#e5635f")
 
     def _on_export(self):
@@ -701,6 +850,10 @@ class DocPage(QWidget):
         self.translated_subtitle_entries = None
         self._pending_export_fmt = None
         self._last_outputs = []
+        if not self._installing_deps:
+            self._pending_action = None
+            self._auto_failed_pkgs.clear()
+            self._refresh_doc_deps_button()
         self.convert_combo.clear()
         self.convert_combo.setEnabled(False)
         self.convert_btn.setEnabled(False)

@@ -35,15 +35,16 @@ class LocalHotkeyTests(unittest.TestCase):
     """Ctrl+Enter 现在可配置、可禁用，并与全局快捷键一起做冲突检测。"""
 
     def test_default_disable_and_custom(self):
+        defaults = hotkeys.get_local_hotkeys({})
+        self.assertEqual(defaults['translate_home'], 'ctrl+enter')
+        self.assertEqual(defaults['image_undo'], 'ctrl+z')
+        self.assertEqual(defaults['image_redo'], 'ctrl+y')
         self.assertEqual(
-            hotkeys.get_local_hotkeys({}),
-            {'translate_home': 'ctrl+enter'})
+            hotkeys.get_local_hotkeys({'hotkey_local_translate': ''})['translate_home'],
+            '', '显式写空 = 用户主动禁用，不能被默认值覆盖')
         self.assertEqual(
-            hotkeys.get_local_hotkeys({'hotkey_local_translate': ''}),
-            {'translate_home': ''}, '显式写空 = 用户主动禁用，不能被默认值覆盖')
-        self.assertEqual(
-            hotkeys.get_local_hotkeys({'hotkey_local_translate': 'Alt+Q'}),
-            {'translate_home': 'alt+q'})
+            hotkeys.get_local_hotkeys({'hotkey_local_translate': 'Alt+Q'})['translate_home'],
+            'alt+q')
 
     def test_global_manager_never_sees_local_action(self):
         cfg = {'hotkey_local_translate': 'ctrl+enter', 'hotkey': 'ctrl+shift+a'}

@@ -48,6 +48,13 @@ LOCAL_HOTKEY_ACTIONS = OrderedDict([
     ('translate_home', (
         '翻译（主页 · 窗口内）', 'hotkey_local_translate',
         '在「翻译」页直接把识别文本送去翻译；仅本程序窗口内生效')),
+    ('image_undo', (
+        '撤销（图片处理）', 'hotkey_image_undo',
+        '撤销上一次橡皮擦涂抹或处理结果；仅在图片页的预览区有焦点时生效，'
+        '不影响输入框里的文字撤销')),
+    ('image_redo', (
+        '重做（图片处理）', 'hotkey_image_redo',
+        '恢复刚被撤销的橡皮擦涂抹或处理结果；仅在图片页预览区生效')),
 ])
 
 # 程序里已经被固定占用的窗口级组合。用户把自定义快捷键设成这些会与
@@ -58,7 +65,9 @@ RESERVED_LOCAL_HOTKEYS = {
     'ctrl+c': '复制文本',
     'ctrl+v': '粘贴文本',
     'ctrl+x': '剪切文本',
-    'ctrl+z': '撤销',
+    # Ctrl+Z 不再是「禁止用户绑定」的保留键：它已作为图片处理撤销的
+    # 默认值登记在 LOCAL_HOTKEY_ACTIONS 里，和其它动作的撞车由
+    # find_conflicts() 统一检查； QWidgetShortcut 确保不抢输入框的撤销。
     'ctrl+s': '保存',
     'ctrl+w': '关闭窗口',
     'ctrl+o': '打开文件',
@@ -79,6 +88,8 @@ DEFAULT_HOTKEYS = {
 # 用户清空输入框 = 主动禁用，配置里显式写 '' 时不会被默认值覆盖。
 DEFAULT_LOCAL_HOTKEYS = {
     'translate_home': 'ctrl+enter',
+    'image_undo': 'ctrl+z',
+    'image_redo': 'ctrl+y',
 }
 
 _ACTION_BY_CONFIG_KEY = {

@@ -81,7 +81,7 @@ QToolTip {{
 }}
 
 /* ---- 内容画布 ---- */
-#homePage, #docPage, #settingsContainer, #avPage {{
+#homePage, #docPage, #settingsContainer, #avPage, #imagePage {{
     background: {p.BG};
 }}
 /* 滚动区自身透明，露出页面底色；不要写成实例级 stylesheet，
@@ -326,6 +326,54 @@ QPushButton#segment {{
 }}
 QPushButton#segment:hover {{ color: {p.TEXT}; }}
 QPushButton#segment:checked {{ background: {p.SELECTION}; color: {p.TEXT_STRONG}; font-weight: 600; }}
+
+/* ---- 图片处理页：状态胶囊 / 参数面板 / 滑块 ---- */
+QFrame#statusPill {{
+    background: {p.SURFACE};
+    border: 1px solid {p.BORDER};
+    border-radius: 13px;
+}}
+QLabel#statusPill {{
+    background: transparent;
+    border: none;
+    color: {p.TEXT_MUTED};
+    font-size: 12px;
+}}
+QFrame#subPanel {{
+    background: {p.BG_INPUT};
+    border: 1px solid {p.BORDER_SOFT};
+    border-radius: 10px;
+}}
+QSlider::groove:horizontal {{
+    background: {p.BORDER};
+    height: 4px;
+    border-radius: 2px;
+}}
+QSlider::sub-page:horizontal {{ background: {p.PRIMARY}; border-radius: 2px; }}
+QSlider::handle:horizontal {{
+    background: {p.TEXT_STRONG};
+    width: 12px;
+    height: 12px;
+    margin: -4px 0;
+    border-radius: 6px;
+}}
+QSlider::handle:horizontal:hover {{ background: {p.PRIMARY}; }}
+QProgressBar#thinBar {{
+    background: {p.BG_INPUT};
+    border: none;
+    border-radius: 3px;
+    height: 5px;
+    text-align: center;
+    color: transparent;
+}}
+QProgressBar#thinBar::chunk {{ background: {p.PRIMARY}; border-radius: 3px; }}
+QPushButton#eraserTool:checked {{
+    background: {p.SELECTION};
+    border: 1px solid {p.PRIMARY};
+    color: {p.TEXT_STRONG};
+    font-weight: 600;
+}}
+QPushButton#eraserTool:checked:hover {{ background: {p.SELECTION}; border-color: {p.PRIMARY}; }}
 
 /* ---- 复选框 ---- */
 QCheckBox {{

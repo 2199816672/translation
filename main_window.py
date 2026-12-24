@@ -25,6 +25,7 @@ from pages.home_page import HomePage
 from pages.settings_page import SettingsPage
 from pages.doc_page import DocPage
 from pages.av_page import AVPage
+from pages.image_page import ImagePage
 from screenshot_overlay import ScreenshotOverlay, FullscreenCapture
 from status_bus import StatusBus
 from task_center import TASK_CENTER
@@ -192,10 +193,12 @@ class MainWindow(FluentWindow):
         self.home = HomePage(self)
         self.doc = DocPage(self)
         self.av = AVPage(self)
+        self.images = ImagePage(self)
         self.settings = SettingsPage(self)
 
         self.addSubInterface(self.home, FluentIcon.GAME, "翻译")
         self.addSubInterface(self.doc, FluentIcon.DOCUMENT, "文档处理")
+        self.addSubInterface(self.images, FluentIcon.PHOTO, "图片处理")
         self.addSubInterface(self.av, FluentIcon.VIDEO, "音视频")
         self.addSubInterface(self.settings, FluentIcon.SETTING, "设置")
         # 所有页面的下拉框统一防截断：popup 按内容展开，长选项不再显示成
@@ -863,6 +866,8 @@ class MainWindow(FluentWindow):
         }
         handlers.update({
             'translate_home': self.home._on_translate,
+            'image_undo': self._image_undo,
+            'image_redo': self._image_redo,
             'show_window': self._restore_from_tray,
             'caption_start': self._show_caption_window,
             'caption_hide': self._toggle_caption_overlay,
@@ -876,6 +881,25 @@ class MainWindow(FluentWindow):
             'diagnostics': self._copy_diagnostics,
         })
         return handlers
+
+    def _focus_image_page(self):
+        """命令面板触发图片动作时先把图片页切到前台。"""
+        self._restore_from_tray()
+        try:
+            self.switchTo(self.images)
+        except Exception:
+            try:
+                self.stackedWidget.setCurrentWidget(self.images)
+            except Exception:
+                pass
+
+    def _image_undo(self):
+        self._focus_image_page()
+        return self.images.undo()
+
+    def _image_redo(self):
+        self._focus_image_page()
+        return self.images.redo()
 
     def _copy_diagnostics(self):
         import ui_feedback
@@ -2195,6 +2219,7 @@ class MainWindow(FluentWindow):
         # 窗口内快捷键（如主页 Ctrl+Enter 翻译）由 QShortcut 注册，不归
         # HotkeyManager 管；配置一变就重建，用户不用重启程序。
         self.home.refresh_shortcuts()
+        self.images.refresh_shortcuts()
         # 识别语言变了也要让主窗口重建识别器：旧实例粘着上次探测出的语言，
         # 且 OCR 扫描缓存里存的是旧语言的结果。
         if (old_engine != new_engine or old_model_dir != new_model_dir

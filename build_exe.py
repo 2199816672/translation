@@ -18,6 +18,7 @@
   目录 user_libs（不进安装清单，升级后不用重装），见 main.py 的 worker 模式。
 """
 import argparse
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -35,9 +36,11 @@ HIDDEN_IMPORTS = [
     "speech_recognizer", "live_caption", "realtime_translate",
     "screenshot_overlay", "subtitle_overlay", "subtitle", "text_segment",
     "format_convert", "doc_parser", "office_bridge", "convert_libs",
+    "auto_deps",
     "resize_util", "batch_transcribe", "batch_dialog", "flow_layout",
     "pages", "pages.home_page", "pages.doc_page",
     "pages.av_page", "pages.settings_page", "pages.ocr_model_dialog",
+    "pages.image_page", "image_processing",
     "user_messages", "cancelable",
     "ocr_models", "ocr_model_download", "diagnostics", "status_bus",
     "task_center", "ui_theme",
@@ -52,6 +55,7 @@ HIDDEN_IMPORTS = [
     "tokenizers", "sounddevice", "soundcard", "zhconv",
     "deep_translator", "requests", "PIL.Image", "cv2", "numpy",
     "pdfplumber", "pdfminer", "docx", "pptx", "fitz", "openpyxl",
+    "pdf2docx", "reportlab", "docx2pdf", "fontTools",
     # EasyOCR / torch / scipy 是用户在设置页点「安装」后才装进 user_libs 的，
     # PyInstaller 分析入口脚本时根本看不到它们，于是这些包运行时才会 import
     # 的标准库模块不会被收进 PYZ。实测缺 graphlib 时 torch 2.15 直接抛
@@ -67,6 +71,46 @@ HIDDEN_IMPORTS = [
 # 报 "cannot import name 'ImageStat' from 'PIL'"，用户以为组件没装好。
 # 这些全是纯 Python 子模块，体积可忽略。
 COLLECT_SUBMODULES = ("PIL",)
+
+# 打包前必须逐项校验的第三方库（module -> pip 包名）。
+# PyInstaller 对构建环境里缺失的包会静默跳过，结果打出的安装包打开
+# PDF→Word 才报「请先安装依赖」，而安装版用户机器上根本没有 pip。
+# 这里 fail fast，绝不静默产出缺组件的残包。
+REQUIRED_MODULES = {
+    "pdf2docx": "pdf2docx",
+    "reportlab": "reportlab",
+    "docx2pdf": "docx2pdf",
+    "fitz": "PyMuPDF",
+    "pdfplumber": "pdfplumber",
+    "docx": "python-docx",
+    "pptx": "python-pptx",
+    "openpyxl": "openpyxl",
+    "cv2": "opencv-python-headless",
+    "numpy": "numpy",
+    "PIL": "Pillow",
+    "sounddevice": "sounddevice",
+    "soundcard": "soundcard",
+    "faster_whisper": "faster-whisper",
+    "av": "av",
+    "ctranslate2": "ctranslate2",
+    "zhconv": "zhconv",
+    "deep_translator": "deep-translator",
+    "keyboard": "keyboard",
+    "requests": "requests",
+}
+
+
+def check_build_deps():
+    """返回缺失的 (module, package) 列表；空列表表示打包环境完整。"""
+    missing = []
+    for module, package in REQUIRED_MODULES.items():
+        try:
+            if importlib.util.find_spec(module) is None:
+                missing.append((module, package))
+        except (ImportError, ValueError):
+            missing.append((module, package))
+    return missing
+
 
 # 体积以 GB 计的可选后端 / 开发依赖
 EXCLUDES = [
@@ -88,6 +132,16 @@ def main() -> int:
     icon = ROOT / "assets" / "app_icon.ico"
     if not icon.is_file():
         print("缺少 assets/app_icon.ico；请先由 app_icon.png 生成")
+        return 1
+
+    missing = check_build_deps()
+    if missing:
+        print("打包环境缺少以下必需组件，已中止打包（避免生成残缺安装包）：",
+              file=sys.stderr)
+        for module, package in missing:
+            print(f"  - {package}（import {module}）", file=sys.stderr)
+        print("请先在当前 Python 环境执行：python -m pip install -r requirements.txt",
+              file=sys.stderr)
         return 1
 
     cmd = [

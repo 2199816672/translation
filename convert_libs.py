@@ -44,14 +44,15 @@ def missing_component(pip_name):
     """缺少可选组件时给用户一条真正走得通的指引。
 
     安装版（PyInstaller 冻结态）用户机器上通常没有 Python / pip，
-    显示「pip install xxx」等于给了一条死路；程序本身就有在线安装入口。
+    显示「pip install xxx」等于给了一条死路；程序会自动在线补齐并重试，
+    自动安装失败时再让用户点「重试安装组件」。
     """
     import sys
     if getattr(sys, "frozen", False):
-        return (f"缺少「{pip_name}」组件。请打开「设置」页，"
-                "点对应功能旁的「安装」按钮在线安装（无需重启）")
-    return (f"缺少「{pip_name}」组件：可执行 pip install {pip_name} 安装，"
-            "或在程序「设置」页点安装按钮在线安装")
+        return (f"缺少「{pip_name}」组件。程序将自动在线安装并重试；"
+                "若自动安装失败，请点转换栏的「重试安装组件」（无需重启）")
+    return (f"缺少「{pip_name}」组件：程序将自动在线安装并重试，"
+            f"也可手动执行 pip install {pip_name} 或在设置页安装")
 
 
 def _need(module, pip_name):

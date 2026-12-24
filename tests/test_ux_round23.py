@@ -174,6 +174,7 @@ class MainWindowContractTests(unittest.TestCase):
 try:
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     from PySide6.QtCore import Qt  # noqa: F401
+    import qfluentwidgets, numpy  # noqa: F401  半装依赖的解释器要整体跳过
     HAS_QT = True
 except Exception:                                          # pragma: no cover
     HAS_QT = False

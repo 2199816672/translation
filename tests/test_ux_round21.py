@@ -278,6 +278,7 @@ try:
     # 真实 PySide6 只在 Python 3.11 环境可用，默认解释器会自动跳过。
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QMessageBox
+    import qfluentwidgets, numpy  # noqa: F401  半装依赖的解释器要整体跳过
     HAS_QT = True
 except ImportError:  # pragma: no cover
     HAS_QT = False
